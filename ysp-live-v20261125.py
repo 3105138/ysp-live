@@ -55,7 +55,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261227b'
+__version__ = '20261227c'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2921,6 +2921,217 @@ def _line_health_snapshot ()->dict :
                       'last_error':d ['last_error']}
     return out
 
+# ===== 动态选线：可用线路自动优先 + 综合评分 =====
+# 原固定优先级链只按失败回退/定时回切决定当前线路。这里为每个频道的每条线路
+# （歌华/网页版/JCE/BK/时移直播）记录最近成功失败、连续失败次数与刷新耗时：
+#   - 全部候选线路都可用：沿用原始优先级顺序（保持原有习惯，不做无谓切换）；
+#   - 只有部分线路可用：可用线路自动排到前面，可用线路之间按「加载耗时短、清晰度好、
+#     稳定」综合评分择优；不可用（冷却/封禁/连续失败）线路留在后面等待恢复探测。
+LINE_SELECT_ENABLED =os .environ .get ('YSP_LINE_SELECT','1').strip ().lower ()not in ('0','false','no','off')
+LINE_USABLE_TTL =45.0         # 最近成功在该秒数内才认为线路“当前可用”
+LINE_FAIL_TTL =30.0           # 连续失败后保持不可用判定的秒数
+LINE_SWITCH_MARGIN =0.08      # 可用线路之间切换所需的最低评分优势，避免评分抖动来回切
+LINE_MIN_DWELL_SEC =8.0       # 可用线路之间切换的最小驻留时间
+LINE_LOAD_TARGET_MS =2500.0   # 加载耗时评分归一化上限（>=该值记 0 分）
+# 清晰度/线路质量静态权重（0~1）：JCE/网页版/时移直播为 1080p，歌华/BK 画质通常略低
+LINE_QUALITY ={'device':1.10 ,'engine':1.05 ,'jce':1.0 ,'web':1.0 ,'tslive':0.95 ,'gehua':0.88 ,'bk':0.82 }
+# 时移直播画面滞后约 70 秒，清晰度相同但直播时效差，评分中扣减
+LINE_DELAY_PENALTY ={'tslive':0.16 }
+LINE_SCORE_WEIGHTS =(0.45 ,0.35 ,0.20 )  # 加载耗时、清晰度、稳定性
+
+def _line_stats_of (ch ):
+    stats =getattr (ch ,'line_stats',None )
+    if stats is None :
+        stats ={}
+        ch .line_stats =stats 
+    return stats 
+
+def _line_stat_ok (ch ,name ,elapsed_ms ):
+    now =time .time ()
+    with ch .lock :
+        d =_line_stats_of (ch ).setdefault (name ,{'ok_at':0.0 ,'fail_at':0.0 ,'fail_streak':0 ,'load_ms':0.0 ,'last_error':''})
+        ms =max (0.0 ,float (elapsed_ms ))
+        prev_ms =float (d .get ('load_ms')or 0.0 )
+        # 指数滑动平均：单次抖动不主导评分
+        d ['load_ms']=round (ms if prev_ms <=0.0 else prev_ms *0.65 +ms *0.35 ,1 )
+        d ['ok_at']=now 
+        d ['fail_streak']=0 
+        d ['last_error']=''
+
+def _line_stat_fail (ch ,name ,err =''):
+    now =time .time ()
+    with ch .lock :
+        d =_line_stats_of (ch ).setdefault (name ,{'ok_at':0.0 ,'fail_at':0.0 ,'fail_streak':0 ,'load_ms':0.0 ,'last_error':''})
+        d ['fail_at']=now 
+        d ['fail_streak']=int (d .get ('fail_streak')or 0 )+1 
+        d ['last_error']=(str (err )or '')[:120 ]
+
+def _line_cooldown_until (ch ,name ,now ):
+    if name =='gehua':
+        return float (getattr (ch ,'gehua_retry_at',0.0 )or 0.0 )
+    if name =='web':
+        return float (getattr (ch ,'web_retry_at',0.0 )or 0.0 )
+    if name =='bk':
+        return float (getattr (ch ,'bk_retry_at',0.0 )or 0.0 )
+    if name =='tslive':
+        if _tslive_blocked_reason (ch .slug ):
+            return float ('inf')
+        return float (getattr (ch ,'ts_retry_at',0.0 )or 0.0 )
+    if name =='jce':
+        if _jce_15006_active ():
+            return float ('inf')
+        return 0.0 
+    return 0.0 
+
+def _line_state (ch ,name ,now =None ):
+    """线路当前状态：usable（可用）/ unusable（不可用）/ unknown（未确认或已过期）。"""
+    if now is None :
+        now =time .time ()
+    if _line_cooldown_until (ch ,name ,now )>now :
+        return 'unusable'
+    d =_line_stats_of (ch ).get (name )
+    if not d :
+        return 'unknown'
+    ok_at =float (d .get ('ok_at')or 0.0 )
+    fail_at =float (d .get ('fail_at')or 0.0 )
+    streak =int (d .get ('fail_streak')or 0 )
+    if streak >=2 and (now -fail_at )<=LINE_FAIL_TTL :
+        return 'unusable'
+    if ok_at >0.0 and (now -ok_at )<=LINE_USABLE_TTL :
+        # 单次瞬时失败（streak<=1）仍视为可用，沿用现有缓存列表，避免抖一下就换线
+        return 'usable'
+    if fail_at >ok_at and (now -fail_at )<=LINE_FAIL_TTL :
+        return 'unusable'
+    return 'unknown'
+
+def _line_score (ch ,name ,now =None ):
+    """综合评分：加载耗时越短、清晰度越高、越稳定得分越高；时移直播扣时效分。"""
+    if now is None :
+        now =time .time ()
+    d =_line_stats_of (ch ).get (name )or {}
+    load_ms =float (d .get ('load_ms')or 0.0 )
+    load_score =max (0.0 ,min (1.0 ,1.0 -load_ms /LINE_LOAD_TARGET_MS ))if load_ms >0.0 else 0.0 
+    quality =max (0.0 ,min (1.2 ,float (LINE_QUALITY .get (name ,0.85 ))))
+    streak =int (d .get ('fail_streak')or 0 )
+    stability =max (0.0 ,1.0 -0.25 *min (4 ,streak ))
+    fail_at =float (d .get ('fail_at')or 0.0 )
+    ok_at =float (d .get ('ok_at')or 0.0 )
+    if fail_at >ok_at :
+        stability *=0.5 
+    wl ,wq ,ws =LINE_SCORE_WEIGHTS 
+    score =wl *load_score +wq *quality +ws *stability -float (LINE_DELAY_PENALTY .get (name ,0.0 ))
+    return round (score ,4 )
+
+def _line_candidates (ch ):
+    """该频道所有候选线路，按原始优先级顺序（默认主线路在前，其余按现有回退顺序）。"""
+    has_web =_has_web (ch )
+    has_gehua =_has_gehua (ch )
+    has_ts =_tslive_has_channel (ch )
+    if ch .slug in FORCE_BK :
+        order =['bk']
+        if has_web :
+            order .append ('web')
+        if has_gehua :
+            order .append ('gehua')
+        order .append ('jce')
+        if has_ts :
+            order .append ('tslive')
+        return order 
+    if _gehua_primary (ch ):
+        order =['gehua']
+        if has_web :
+            order .append ('web')
+        order .extend (['jce','bk'])
+        if has_ts :
+            order .append ('tslive')
+        return order 
+    if _web_primary (ch ):
+        order =['web']
+        if has_gehua :
+            order .append ('gehua')
+        order .extend (['jce','bk'])
+        if has_ts :
+            order .append ('tslive')
+        return order 
+    order =['jce']
+    if has_web :
+        order .append ('web')
+    if has_gehua :
+        order .append ('gehua')
+    order .append ('bk')
+    if has_ts :
+        order .append ('tslive')
+    return order 
+
+def _line_primary_recovery_allowed (ch ,name ):
+    """原静态主线路的定时回切是否允许执行：动态选线启用时，若该主线路本身仍可用，
+    说明当前线路是评分择优的结果，不再强行切回；仅在主线路不可用/过期时按退避探测恢复。"""
+    if not LINE_SELECT_ENABLED :
+        return True 
+    return _line_state (ch ,name )!='usable'
+
+def _line_select_apply (ch ,is_foreground =False ):
+    """按可用性与综合评分选择当前线路（ch.mode），返回是否发生切换。"""
+    if not LINE_SELECT_ENABLED :
+        return False 
+    now =time .time ()
+    order =_line_candidates (ch )
+    if len (order )<2 :
+        return False 
+    states ={name :_line_state (ch ,name ,now )for name in order }
+    usable =[name for name in order if states [name ]=='usable']
+    if not usable :
+        return False 
+    all_usable =len (usable )==len (order )
+    if all_usable :
+        desired =order [0 ]
+    else :
+        desired =max (usable ,key =lambda n :(_line_score (ch ,n ,now ),-order .index (n )))
+    cur =ch .mode 
+    if desired ==cur :
+        return False 
+    cur_state =states .get (cur ,'unknown')
+    if cur_state =='usable' and not all_usable :
+        # 当前线路仍可用：满足最小驻留且评分明显更优时才切，避免评分抖动导致频繁换线
+        if now -float (getattr (ch ,'line_mode_since',0.0 )or 0.0 )<LINE_MIN_DWELL_SEC :
+            return False 
+        cur_score =_line_score (ch ,cur ,now )
+        des_score =_line_score (ch ,desired ,now )
+        if des_score <cur_score +LINE_SWITCH_MARGIN :
+            return False 
+    old =cur 
+    ch .mode =desired 
+    ch .line_mode_since =now 
+    if desired ==order [0 ]:
+        ch .entered_backup_at =0.0 
+    else :
+        ch .entered_backup_at =now 
+    log (f'[{ch.slug}] 动态选线: {old}→{desired}（可用 {"/".join(usable)}；评分 {desired}={_line_score(ch,desired,now):.2f}）',min_interval=5.0 )
+    return True 
+
+def line_select_status ():
+    now =time .time ()
+    channels ={}
+    for ch in list (CHANNEL_MAP .values ()):
+        stats =getattr (ch ,'line_stats',None )or {}
+        if not stats :
+            continue 
+        order =_line_candidates (ch )
+        states ={name :_line_state (ch ,name ,now )for name in order }
+        usable =[name for name in order if states [name ]=='usable']
+        channels [ch .slug ]={
+            'mode':ch .mode ,
+            'order':order ,
+            'usable':usable ,
+            'states':states ,
+            'scores':{name :_line_score (ch ,name ,now )for name in order },
+            'load_ms':{name :round (float ((stats .get (name )or {}).get ('load_ms')or 0.0 ),1 )for name in order },
+        }
+    return {'enabled':LINE_SELECT_ENABLED ,
+            'weights':{'load':LINE_SCORE_WEIGHTS [0 ],'quality':LINE_SCORE_WEIGHTS [1 ],'stability':LINE_SCORE_WEIGHTS [2 ]},
+            'usable_ttl_sec':LINE_USABLE_TTL ,'switch_margin':LINE_SWITCH_MARGIN ,
+            'min_dwell_sec':LINE_MIN_DWELL_SEC ,'channels':channels }
+
 def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
     CMD =25312 
     reqid =int (time .time ()*1000 )&2147483647 
@@ -3593,6 +3804,7 @@ def _tslive_merge (ch ,segs ,now_ts ):
 def tslive_refresh (ch ):
     """时移直播备用线路刷新：用新 token 抓 now-offset 近直播窗口并入滚动缓存。
     单次失败沿用现有缓存（播放列表 SWR 兜底），连续失败由 refresh_once 尝试其他线路。"""
+    _t0 =time .time ()
     if not TSLIVE_ENABLED :
         raise RuntimeError ('时移直播已禁用')
     blocked =_tslive_blocked_reason (ch .slug )
@@ -3611,9 +3823,11 @@ def tslive_refresh (ch ):
         if e .code in (12 ,25 ,21 ):
             _tslive_mark_blocked (ch .slug ,('errcode=%d %s'%(e .code ,e .msg ))[:80 ])
         _line_mark ('tslive',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+        _line_stat_fail (ch ,'tslive',e )
         raise 
     except Exception as e :
         _line_mark ('tslive',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+        _line_stat_fail (ch ,'tslive',e )
         raise 
     _tslive_merge (ch ,segs ,now_ts )
     # 缺口回补：缓存最新分片之后、新窗口最早分片之前出现断层时，从断点位置补抓一个窗口
@@ -3638,6 +3852,7 @@ def tslive_refresh (ch ):
     ch .ts_retry_at =0.0 
     ch .ts_last_ok =time .time ()
     _line_mark ('tslive',True )
+    _line_stat_ok (ch ,'tslive',(time .time ()-_t0 )*1000.0 )
     return True 
 
 def _tslive_playlist_locked (ch ):
@@ -4556,6 +4771,9 @@ class Channel :
         self .ts_fail_count =0 
         self .ts_retry_at =0.0 
         self .ts_last_ok =0.0 
+        # 动态选线：每条线路最近成功/失败、连续失败次数与刷新耗时（EWMA）
+        self .line_stats ={}
+        self .line_mode_since =time .time ()
         self .jce_fail_count =0 
         self .backup_fail_count =0  # 备用线路(歌华/BK)连续失败次数，用于触发回切 JCE 主线路
         self .entered_backup_at =0.0  # 最近一次切入备线(歌华/BK)的时间戳，用于驻留超时主动回切 JCE
@@ -4715,12 +4933,16 @@ def defn_label (defn ):
         return '720p'
     return defn or '1080p'
 def jce_refresh (ch ,is_foreground :bool =False ):
+    _t0 =time .time ()
     try :
         segs =jce_fetch (ch ,is_foreground =is_foreground )
     except Exception as exc :
         _line_mark ('jce',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        if not isinstance (exc ,JceRateLimited ):
+            _line_stat_fail (ch ,'jce',exc )
         raise 
     _line_mark ('jce',True )
+    _line_stat_ok (ch ,'jce',(time .time ()-_t0 )*1000.0 )
     new_urls :list [str ]=[]
     with ch .lock :
         added =0 
@@ -4772,6 +4994,7 @@ def jce_refresh (ch ,is_foreground :bool =False ):
 BK_URL_COOLDOWN_SEC =60.0  # BK 单地址 403/429 后冷却秒数：冷却期内换另一地址，全部冷却则直接等待
 def bk_refresh (ch ):
     now =time .time ()
+    _t0 =now 
     if now <getattr (ch ,'bk_retry_at',0.0 ):
         raise RuntimeError ('BK 冷却中')
     down =getattr (ch ,'bk_url_down',None )
@@ -4791,6 +5014,7 @@ def bk_refresh (ch ):
             ch .bk_urls =bk_playurls (ch .sid ,ch .pid ,ch .defn )
         except Exception as e :
             _line_mark ('bk',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+            _line_stat_fail (ch ,'bk',e )
             raise 
         ch .bk_urls_time =now 
         log (f'[{ch .slug }] bkliveinfo 备用通道就绪 ({len (ch .bk_urls )} 地址)',min_interval =60.0 )
@@ -4811,6 +5035,7 @@ def bk_refresh (ch ):
                     ch .last_error =''
                 ch .bk_retry_at =0.0 
                 _line_mark ('bk',True )
+                _line_stat_ok (ch ,'bk',(time .time ()-_t0 )*1000.0 )
                 return True 
             except urllib .error .HTTPError as e :
                 last_err ='HTTPError: HTTP %s'%e .code 
@@ -4839,12 +5064,14 @@ def bk_refresh (ch ):
     ch .bk_urls_time =0 
     ch .bk_retry_at =time .time ()+BK_URL_COOLDOWN_SEC 
     _line_mark ('bk',False ,last_err [:100 ])
+    _line_stat_fail (ch ,'bk',last_err )
     log (f'[{ch.slug}] BK 连续拉取失败: {last_err[:160]}', min_interval=10.0)
     raise RuntimeError (last_err [:120 ]or 'bk playlist failed')
 def _has_gehua (ch ):
     return bool (_gehuaws and _gehuaws .has_channel (ch .slug ))
 def gehua_refresh (ch ):
     # 歌华备用线路（中国视听卫视源）：由 provider 拉取上游 m3u8 并把分片改写为网关中转地址。
+    _t0 =time .time ()
     if not _has_gehua (ch ):
         raise RuntimeError ('该频道无歌华备用线路')
     host =ch .req_host or f'localhost:{server_port }'
@@ -4855,11 +5082,13 @@ def gehua_refresh (ch ):
             raise RuntimeError ('歌华播放列表无效')
     except Exception as exc :
         _line_mark ('gehua',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        _line_stat_fail (ch ,'gehua',exc )
         raise
     with ch .lock :
         ch .gehua_playlist =pl
         ch .last_error =''
     _line_mark ('gehua',True )
+    _line_stat_ok (ch ,'gehua',(time .time ()-_t0 )*1000.0 )
     return True
 def _gehua_primary (ch ):
     return bool (_has_gehua (ch )and (WS_GEHUA_PRIMARY_ALL or ch .slug in WS_GEHUA_PRIMARY_SLUGS ))
@@ -4885,6 +5114,7 @@ def _reset_to_default (ch ):
         ch .web_retry_at =0.0
 def web_refresh (ch ):
     # 央视频网页版线路（PC 取流 encrypt=2 加扰流，由伴生引擎解密并重写为网关中转分片）。
+    _t0 =time .time ()
     if not _has_web (ch ):
         raise RuntimeError ('该频道无央视频网页版线路')
     host =ch .req_host or f'localhost:{server_port }'
@@ -4895,11 +5125,13 @@ def web_refresh (ch ):
             raise RuntimeError ('央视频网页版播放列表无效')
     except Exception as exc :
         _line_mark ('web',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        _line_stat_fail (ch ,'web',exc )
         raise
     with ch .lock :
         ch .web_playlist =pl
         ch .last_error =''
     _line_mark ('web',True )
+    _line_stat_ok (ch ,'web',(time .time ()-_t0 )*1000.0 )
     return True
 GEHUA_RETRY_BASE_SEC =30.0
 GEHUA_RETRY_MAX_SEC =600.0
@@ -5011,7 +5243,8 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             ch .mode ='gehua'
             return False 
         return False 
-    if ch .mode in ('jce','bk','web','tslive')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
+    if (ch .mode in ('jce','bk','web','tslive')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 )
+            and _line_primary_recovery_allowed (ch ,'gehua')):
         try :
             ok =gehua_refresh (ch )
             if ok :
@@ -5127,7 +5360,8 @@ def _web_primary_refresh (ch ,is_foreground ):
             ch .mode ='web'
             return False
         return False
-    if ch .mode in ('jce','gehua','bk','tslive')and time .time ()>=getattr (ch ,'web_retry_at',0.0 ):
+    if (ch .mode in ('jce','gehua','bk','tslive')and time .time ()>=getattr (ch ,'web_retry_at',0.0 )
+            and _line_primary_recovery_allowed (ch ,'web')):
         try :
             ok =web_refresh (ch )
             if ok :
@@ -5164,7 +5398,14 @@ def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
     return bool (ok )
 def _try_recover_primary (ch ,is_foreground :bool =False )->bool :
     """备用线路驻留超时/持续失败后，按默认主线路回切一次（网页版主线路优先试网页版）。"""
+    now =time .time ()
     if _web_primary (ch ):
+        # 动态选线启用时：网页版仍可用说明当前线路是评分择优结果，不强行切回；
+        # 网页版处于退避冷却期也不探测，等冷却到期再试。
+        if LINE_SELECT_ENABLED and _line_state (ch ,'web',now )=='usable':
+            return False
+        if now <float (getattr (ch ,'web_retry_at',0.0 )or 0.0 ):
+            return False
         try :
             ok =web_refresh (ch )
         except JceClientDisconnected :
@@ -5176,8 +5417,13 @@ def _try_recover_primary (ch ,is_foreground :bool =False )->bool :
             ch .mode ='web'
             ch .backup_fail_count =0
             ch .web_fail_streak =0
+            ch .line_mode_since =time .time ()
             log (f'[{ch.slug}] 已回切央视频网页版主线路',min_interval =15.0 )
         return bool (ok )
+    if _jce_15006_active ():
+        return False
+    if LINE_SELECT_ENABLED and ch .mode !='jce' and _line_state (ch ,'jce',now )=='usable':
+        return False
     return _try_recover_jce (ch ,is_foreground =is_foreground )
 def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     # 线路优先级：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
@@ -5218,11 +5464,16 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
         try :
             ok =gehua_refresh (ch )
             _backup_record (ok )
+            if ok :
+                ch .gehua_fail_streak =0
+                ch .gehua_retry_at =0.0
             return ok 
         except JceClientDisconnected :
             return False 
         except Exception as gh_error :
             _backup_record (False )
+            ch .gehua_fail_streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
+            ch .gehua_retry_at =time .time ()+_gehua_backoff_delay (ch .gehua_fail_streak )
             log (f'[{ch.slug}] 歌华备用线路不可用，回退 BK: {type(gh_error).__name__}: {str(gh_error)[:80]}', min_interval=10.0)
             try :
                 ch .mode = 'bk'
@@ -5247,6 +5498,12 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
         return True
     return False 
 def refresh_once (ch ,is_foreground :bool =False ):
+    # 动态选线：按各线路当前可用性与综合评分选择当前线路（不可用线路排后，可用线路择优）。
+    if LINE_SELECT_ENABLED :
+        try :
+            _line_select_apply (ch ,is_foreground =is_foreground )
+        except Exception as sel_err :
+            log (f'[{ch.slug}] 动态选线异常（沿用当前线路 {ch.mode}）: {type(sel_err).__name__}: {str(sel_err)[:80]}',min_interval=30.0 )
     # 三条线路按优先级兜底：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # 歌华未覆盖的频道（央视、CETV-1、国学频道等）保持 JCE ↔ BK 双向兜底。
     if _gehua_primary (ch ):
@@ -5894,6 +6151,7 @@ class Handler (BaseHTTPRequestHandler ):
             "device_guard":(resolver .high_bitrate_guard_status ()if resolver else {}),
             "bk_catchup":bk_catchup_status (),
             "tslive":tslive_status (),
+            "line_select":line_select_status (),
             "lines":_line_health_snapshot (),
             "official_epg":_official_epg_status (),
             "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
