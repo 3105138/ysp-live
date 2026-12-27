@@ -4,6 +4,7 @@ import atexit
 import base64 
 import binascii 
 import collections 
+import concurrent .futures 
 import contextlib 
 import dataclasses 
 import datetime 
@@ -54,7 +55,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261225d'
+__version__ = '20261227a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3130,6 +3131,383 @@ def fetch_jce_catchup_playlist (ch ,start_ts :int ,end_ts :int ,cancel_check =No
         if last_err :
             raise last_err
     raise RuntimeError ('catchup playlist unavailable')
+
+# ===== BK/TVK 7 天回看（bkliveinfo playbacktime 时移）=====
+# 央视频手机 App 的 TVK 播放器回看/时移走 bkliveinfo 的 playbacktime 参数（epoch 秒），
+# 与 JCE 25312 时移完全独立：返回的 m3u8 在 tlivecloud-playback-cdn / mobilelive-playback
+# （切片在 vodcq / tcloud.cctv.com），不受 15006 影响，窗口实测 7 天（604800s）。
+# 单个 playbacktime 只返回 5 片（约 10~30s）滚动窗口，且同一 token 的 m3u8 只能取一次（复用会被
+# CDN 重置连接）；因此每个窗口都用新的 playbacktime 向 bkliveinfo 申请新 token 抓一次，再按
+# PROGRAM-DATE-TIME 合并去重 + 缺口补抓，拼出完整 VOD 回看列表（带 ENDLIST）。
+BK_CATCHUP_ENABLED = os .environ .get ('YSP_BK_CATCHUP','1').strip ().lower ()not in ('0','false','no','off')
+BK_CATCHUP_WORKERS = max (1 ,min (16 ,int (os .environ .get ('YSP_BK_CATCHUP_WORKERS','12')or 12 )))
+BK_CATCHUP_CACHE_TTL = float (os .environ .get ('YSP_BK_CATCHUP_CACHE_TTL','1800')or 1800 )
+BK_CATCHUP_CACHE_MAX = max (4 ,int (os .environ .get ('YSP_BK_CATCHUP_CACHE_MAX','32')or 32 ))
+BK_CATCHUP_MAX_SEC = 604800 
+BK_CATCHUP_MAX_SPAN = max (60 ,int (os .environ .get ('YSP_BK_CATCHUP_MAX_SPAN','7200')or 7200 ))
+BK_CATCHUP_MAX_WINDOWS = 400 
+
+class BkTimeshiftError (RuntimeError ):
+    def __init__ (self ,code ,msg =''):
+        self .code =int (code or 0 )
+        self .msg =msg or ''
+        super ().__init__ (f'BK 回看接口错误 errcode={self .code } {self .msg }'.strip ())
+
+_bk_catchup_cache =collections .OrderedDict ()
+_bk_catchup_cache_lock =threading .Lock ()
+_bk_catchup_inflight ={}
+_bk_catchup_inflight_lock =threading .Lock ()
+_bk_ts_block_until ={}
+_bk_ts_block_lock =threading .Lock ()
+
+def _bk_ts_mark_blocked (slug ,reason ):
+    with _bk_ts_block_lock :
+        _bk_ts_block_until [slug ]=(time .time ()+1800.0 ,reason )
+
+def _bk_ts_blocked_reason (slug ):
+    now =time .time ()
+    with _bk_ts_block_lock :
+        item =_bk_ts_block_until .get (slug )
+        if not item :
+            return None
+        if item [0 ]<=now :
+            _bk_ts_block_until .pop (slug ,None )
+            return None
+        return item [1 ]
+
+def bk_catchup_status ():
+    now =time .time ()
+    with _bk_ts_block_lock :
+        blocked ={k :v [1 ]for k ,v in _bk_ts_block_until .items ()if v [0 ]>now }
+    with _bk_catchup_cache_lock :
+        cached =len (_bk_catchup_cache )
+    return {'enabled':BK_CATCHUP_ENABLED ,'cached':cached ,'blocked':blocked ,
+            'workers':BK_CATCHUP_WORKERS ,'cache_ttl_sec':BK_CATCHUP_CACHE_TTL }
+
+def _bk_timeshift_request (ch ,playback_ts ):
+    """调用 bkliveinfo（TVK iOS cKey）请求 playbacktime=epoch 秒，返回 (m3u8_url, uid, playback_info)。"""
+    cid =str (ch .sid )
+    pid =str (ch .pid )
+    defn =ch .defn or 'fhd'
+    t =_ckey (cid )
+    q =urllib .parse .urlencode ({'atime':'120','livepid':pid ,'cnlid':cid ,'appVer':_CK_APPVER ,'app_version':'300090','caplv':'1','cmd':'2','defn':defn ,'device':'iPhone','encryptVer':'4.2','getpreviewinfo':'0','hevclv':'0','lang':'zh-Hans_CN','livequeue':'0','logintype':'1','nettype':'1','newnettype':'1','newplatform':str (_CK_PLATFORM ),'platform':str (_CK_PLATFORM ),'sdtfrom':'v3021','spacode':'23','spaudio':'1','spdemuxer':'6','spdrm':'2','spdynamicrange':'1','spflv':'1','spflvaudio':'1','sphdrfps':'60','sphttps':'1','spvcode':_BK_H264 ,'spvideo':'4','stream':'1','system':'1','sysver':'ios18.2.1','uhd_flag':'0','cKey':t ['cKey'],'guid':t ['guid'],'fntick':str (t ['ts']),'flowid':t ['flowId'],'playbacktime':str (int (playback_ts ))})
+    last_err =None 
+    p =None 
+    for attempt in range (3 ):
+        try :
+            req =urllib .request .Request ('https://bkliveinfo.ysp.cctv.cn/?'+q ,headers ={'User-Agent':'qqlive','Accept':'application/json'})
+            with urllib .request .urlopen (req ,timeout =8 )as r :
+                p =json .loads (r .read ().decode ('utf-8','replace'))
+            break 
+        except Exception as e :
+            last_err =e 
+            p =None 
+            time .sleep (0.4 *(attempt +1 ))
+    if p is None :
+        raise RuntimeError ('BK 回看请求失败: %s: %s'%(type (last_err ).__name__ ,last_err ))
+    try :
+        rc =int (p .get ('iretcode',-1 ))
+    except (TypeError ,ValueError ):
+        rc =-1 
+    if rc !=0 :
+        raise BkTimeshiftError (rc ,str (p .get ('errinfo')or ''))
+    url =str (p .get ('playurl')or '')
+    if not url :
+        raise RuntimeError ('BK 回看无 playurl')
+    uid =''
+    hh =p .get ('http_header')
+    if isinstance (hh ,dict ):
+        uid =str (hh .get ('UID')or '')
+    pb =p .get ('playback')
+    if not isinstance (pb ,dict ):
+        pb ={}
+    return url ,uid ,pb 
+
+def _bk_ts_window_url (template_url ,target_ts ):
+    """把模板 m3u8 URL 改写成目标时间窗口：tlivecloud 改 starttime=绝对秒，mobilelive 改 delay=相对秒。"""
+    if 'starttime='in template_url :
+        return re .sub (r'([?&]starttime=)\d+',lambda m :m .group (1 )+str (int (target_ts )),template_url ,count =1 )
+    if 'delay='in template_url :
+        delay =max (1 ,int (time .time ())-int (target_ts ))
+        return re .sub (r'([?&]delay=)\d+',lambda m :m .group (1 )+str (delay ),template_url ,count =1 )
+    return None 
+
+def _bk_fetch_ts_playlist (url ,uid ,timeout =8.0 ,retries =3 ):
+    headers ={'User-Agent':'qqlive','Accept':'application/vnd.apple.mpegurl,application/json,*/*'}
+    if uid :
+        headers ['UID']=uid 
+    last_err =None 
+    for attempt in range (max (1 ,int (retries ))):
+        try :
+            req =urllib .request .Request (url ,headers =headers )
+            with urllib .request .urlopen (req ,timeout =timeout )as r :
+                text =r .read ().decode ('utf-8','replace')
+                final =r .geturl ()
+            if '#EXTM3U'in text :
+                return text ,final 
+            last_err =RuntimeError ('invalid timeshift m3u8')
+        except Exception as e :
+            last_err =e 
+        if attempt +1 <retries :
+            time .sleep (0.3 *(attempt +1 ))
+    raise RuntimeError ('BK 回看列表获取失败: %s: %s'%(type (last_err ).__name__ ,last_err ))
+
+def _parse_bk_timeshift_segments (text ,base_url ,fallback_ts =None ):
+    segs =[]
+    cur_pdt =None 
+    cur_dur =0.0 
+    acc_dur =0.0 
+    for raw in text .splitlines ():
+        s =raw .strip ()
+        if not s :
+            continue 
+        if s .startswith ('#EXT-X-PROGRAM-DATE-TIME:'):
+            val =s .split (':',1 )[1 ].strip ()
+            try :
+                dt =datetime .datetime .fromisoformat (val .replace ('Z','+00:00'))
+                if dt .tzinfo is None :
+                    dt =dt .replace (tzinfo =datetime .timezone (datetime .timedelta (hours =8 )))
+                cur_pdt =int (dt .timestamp ())
+            except Exception :
+                cur_pdt =None 
+        elif s .startswith ('#EXTINF:'):
+            try :
+                cur_dur =float (s .split (':',1 )[1 ].split (',')[0 ].strip ())
+            except Exception :
+                cur_dur =0.0 
+        elif not s .startswith ('#'):
+            url =urllib .parse .urljoin (base_url ,s )
+            path =urllib .parse .urlsplit (url ).path 
+            seg_id =path .rsplit ('/',1 )[-1 ]or url 
+            pdt =cur_pdt 
+            if pdt is None and fallback_ts is not None :
+                pdt =int (fallback_ts )+int (round (acc_dur ))
+            segs .append ({'pdt':pdt or 0 ,'dur':cur_dur or 0.0 ,'url':url ,'id':seg_id })
+            acc_dur +=cur_dur or 0.0 
+    return segs 
+
+def _bk_fetch_window (ch ,ts ,cancel_check =None ):
+    """抓取单个回看窗口（约 5 片）：每次都用新的 playbacktime 向 bkliveinfo 申请新 token 再取 m3u8。
+    同一 token 的 m3u8 只允许取一次（复用会被播放 CDN 直接重置连接），所以每次重试都重新申请。"""
+    last_err =None 
+    for attempt in range (3 ):
+        if cancel_check and cancel_check ():
+            raise JceClientDisconnected ()
+        try :
+            url ,uid ,_ =_bk_timeshift_request (ch ,ts )
+            if _bk_ts_window_url (url ,ts )is None :
+                raise RuntimeError ('BK 回看未返回时移地址（可能超出 7 天窗口）')
+            txt ,fin =_bk_fetch_ts_playlist (url ,uid ,retries =1 )
+            segs =_parse_bk_timeshift_segments (txt ,fin ,fallback_ts =ts )
+            if segs :
+                return segs ,url 
+            last_err =RuntimeError ('BK 回看窗口为空')
+        except JceClientDisconnected :
+            raise 
+        except BkTimeshiftError as e :
+            if e .code in (12 ,25 ,21 ):
+                raise 
+            last_err =e 
+        except Exception as e :
+            last_err =e 
+        time .sleep (0.25 *(attempt +1 ))
+    raise last_err or RuntimeError ('BK 回看窗口获取失败')
+
+def _bk_merge_segments (results ,start_ts ,end_ts ):
+    seg_map ={}
+    for segs in results :
+        for s in segs :
+            pdt =s .get ('pdt')or 0 
+            if not pdt or pdt <start_ts -15 or pdt >=end_ts :
+                continue 
+            key =(s ['id'],pdt )
+            if key not in seg_map :
+                seg_map [key ]=s 
+    segs =list (seg_map .values ())
+    segs .sort (key =lambda s :(s ['pdt'],s ['dur']))
+    return segs 
+
+def _bk_find_gaps (segs ,start_ts ,end_ts ,tol =1.5 ):
+    """返回 [start_ts, end_ts] 内未被分片覆盖的缺口 [(gap_start, gap_end), ...]。"""
+    gaps =[]
+    prev_end =float (start_ts )
+    for s in segs :
+        st =s ['pdt']
+        if st >prev_end +tol :
+            gaps .append ((prev_end ,float (st )))
+        end =st +(s ['dur']or 0.0 )
+        if end >prev_end :
+            prev_end =end 
+    if end_ts >prev_end +tol :
+        gaps .append ((prev_end ,float (end_ts )))
+    return gaps 
+
+def _build_bk_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =None ):
+    t_begin =time .time ()
+    first_segs ,first_url =_bk_fetch_window (ch ,start_ts ,cancel_check =cancel_check )
+    win_sec =sum (s ['dur']for s in first_segs )
+    if win_sec <=0 :
+        win_sec =20.0 
+    step =max (4 ,int (win_sec )-4 )  # 留 4 秒重叠，避免分片边界抖动造成缺段
+    starts =list (range (start_ts ,end_ts ,step ))
+    if starts and starts [-1 ]+int (win_sec )-3 <end_ts :
+        tail_ts =max (start_ts ,int (end_ts -win_sec +2 ))
+        if tail_ts >starts [-1 ]:
+            starts .append (tail_ts )
+    if len (starts )>BK_CATCHUP_MAX_WINDOWS :
+        starts =starts [:BK_CATCHUP_MAX_WINDOWS ]
+    results =[first_segs ]
+    errors =[]
+    if len (starts )>1 :
+        def _one (ts ):
+            return _bk_fetch_window (ch ,ts ,cancel_check =cancel_check )[0 ]
+        workers =BK_CATCHUP_WORKERS
+        if 'mobilelive-playback'in first_url :
+            workers =min (workers ,8 )
+        failed_ts =[]
+        with concurrent .futures .ThreadPoolExecutor (max_workers =workers )as ex :
+            futs ={ex .submit (_one ,ts ):ts for ts in starts [1 :]}
+            for fut in concurrent .futures .as_completed (futs ):
+                try :
+                    results .append (fut .result ())
+                except (JceClientDisconnected ,BkTimeshiftError ):
+                    raise 
+                except Exception as e :
+                    failed_ts .append (futs [fut ])
+                    errors .append (e )
+        # 并发失败（连接重置等）的窗口顺序补抓，避免缺段
+        if failed_ts :
+            failed_ts .sort ()
+            still_errors =[]
+            for ts in failed_ts :
+                if cancel_check and cancel_check ():
+                    raise JceClientDisconnected ()
+                try :
+                    results .append (_one (ts ))
+                except (JceClientDisconnected ,BkTimeshiftError ):
+                    raise 
+                except Exception as e :
+                    still_errors .append (e )
+            errors =still_errors 
+    segs =_bk_merge_segments (results ,start_ts ,end_ts )
+    if not segs :
+        raise RuntimeError ('BK 回看无可用分片')
+    # 合并后检测缺口并补抓（分片边界抖动/个别窗口失败导致），最多 2 轮
+    half =max (4 ,int (win_sec //2 ))
+    def _real_gaps ():
+        gs_ =_bk_find_gaps (segs ,start_ts ,end_ts )
+        # 首尾 <8s 的边界缺口属于分片边界对齐问题，补抓也拿不到，忽略
+        return [(a ,b )for a ,b in gs_ if not ((a <=start_ts +1 and b -a <8 )or (b >=end_ts -1 and b -a <8 ))]
+    for _round in range (2 ):
+        gaps =_real_gaps ()
+        if not gaps :
+            break 
+        filled =False 
+        for gs ,ge in gaps [:16 ]:
+            ts =max (start_ts -10 ,int (gs )-2 )
+            tries =0 
+            while ts <ge -1 and tries <6 :
+                if cancel_check and cancel_check ():
+                    raise JceClientDisconnected ()
+                try :
+                    results .append (_bk_fetch_window (ch ,ts ,cancel_check =cancel_check )[0 ])
+                    filled =True 
+                except (JceClientDisconnected ,BkTimeshiftError ):
+                    raise 
+                except Exception as e :
+                    errors .append (e )
+                ts +=half 
+                tries +=1 
+        if not filled :
+            break 
+        segs =_bk_merge_segments (results ,start_ts ,end_ts )
+    gaps =_real_gaps ()
+    missing =sum (b -a for a ,b in gaps )
+    span =max (1.0 ,float (end_ts -start_ts ))
+    if missing >max (20.0 ,0.25 *span ):
+        raise RuntimeError ('BK 回看缺段过多: 缺 %.0fs / %ds (%d 处)'%(missing ,span ,len (gaps )))
+    max_dur =max (s ['dur']for s in segs )or 5.0 
+    lines =['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-PLAYLIST-TYPE:VOD',
+            '#EXT-X-TARGETDURATION:%d'%int (math .ceil (max_dur )),
+            '#EXT-X-MEDIA-SEQUENCE:0']
+    for s in segs :
+        lines .append ('#EXTINF:%.3f,'%s ['dur'])
+        lines .append (s ['url'])
+    lines .append ('#EXT-X-ENDLIST')
+    pl ='\n'.join (lines )+'\n'
+    if errors :
+        log (f'[BK回看] {ch .slug } 部分窗口失败 {len(errors)}/{len(starts)}: {errors[0]}',min_interval =30.0 )
+    if gaps :
+        log (f'[BK回看] {ch .slug } 仍存在缺口 {len(gaps)} 处 共 {missing:.0f}s: {gaps[:3]}',min_interval =30.0 )
+    log (f'[BK回看] {ch .slug } {start_ts }-{end_ts } 拼接成功: {len(segs)} 片 / {len(starts)} 窗口 / 耗时 {time.time()-t_begin:.1f}s',min_interval =5.0 )
+    return pl 
+
+def fetch_bk_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =None ):
+    """BK/TVK 7 天回看：把 5 片滚动时移窗口拼成完整 VOD 列表（带 ENDLIST）。"""
+    if not BK_CATCHUP_ENABLED :
+        raise RuntimeError ('BK 回看已禁用')
+    blocked =_bk_ts_blocked_reason (ch .slug )
+    if blocked :
+        raise RuntimeError (f'BK 回看暂不可用: {blocked}')
+    now =int (time .time ())
+    start_ts =int (start_ts )
+    end_ts =int (end_ts )
+    if end_ts >now -5 :
+        end_ts =now -5 
+    min_start =now -BK_CATCHUP_MAX_SEC +30 
+    if start_ts <min_start :
+        start_ts =min_start 
+    if end_ts -start_ts <10 :
+        raise RuntimeError ('回看时间范围无效')
+    if end_ts -start_ts >BK_CATCHUP_MAX_SPAN :
+        end_ts =start_ts +BK_CATCHUP_MAX_SPAN 
+    cache_key =(ch .slug ,start_ts ,end_ts )
+    now_f =time .time ()
+    with _bk_catchup_cache_lock :
+        item =_bk_catchup_cache .get (cache_key )
+        if item and item [1 ]>now_f :
+            _bk_catchup_cache .move_to_end (cache_key )
+            return item [0 ]
+        if item :
+            _bk_catchup_cache .pop (cache_key ,None )
+    with _bk_catchup_inflight_lock :
+        ev =_bk_catchup_inflight .get (cache_key )
+        if ev is None :
+            ev =threading .Event ()
+            _bk_catchup_inflight [cache_key ]=ev 
+            owner =True 
+        else :
+            owner =False 
+    if not owner :
+        ev .wait (timeout =45.0 )
+        with _bk_catchup_cache_lock :
+            item =_bk_catchup_cache .get (cache_key )
+            if item and item [1 ]>time .time ():
+                return item [0 ]
+        raise RuntimeError ('BK 回看正在生成，请稍后重试')
+    try :
+        pl =_build_bk_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =cancel_check )
+        with _bk_catchup_cache_lock :
+            _bk_catchup_cache [cache_key ]=(pl ,time .time ()+BK_CATCHUP_CACHE_TTL )
+            _bk_catchup_cache .move_to_end (cache_key )
+            while len (_bk_catchup_cache )>BK_CATCHUP_CACHE_MAX :
+                _bk_catchup_cache .popitem (last =False )
+        _line_mark ('bk_catchup',True )
+        return pl 
+    except BkTimeshiftError as e :
+        if e .code in (12 ,25 ,21 ):
+            # 12=版权方限制 25=无登录信息：短时记住，避免每次回看都打一次无效请求
+            _bk_ts_mark_blocked (ch .slug ,f'errcode={e .code } {e .msg }'[:80 ])
+        _line_mark ('bk_catchup',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+        raise 
+    except Exception as e :
+        _line_mark ('bk_catchup',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+        raise 
+    finally :
+        with _bk_catchup_inflight_lock :
+            _bk_catchup_inflight .pop (cache_key ,None )
+        ev .set ()
+
 DEFAULT_CHANNELS =[
 ('cctv1','CCTV-1 综合','2024078201','600001859','fhd'),
 ('cctv2','CCTV-2 财经','2024075401','600001800','fhd'),
@@ -3253,6 +3631,7 @@ TRUE_4K_CHANNELS ={'cctv4k','cctv8k','cctv164k'}
 active_backend_channels =set (BACKEND_CHANNELS )
 TIMESHIFT_SUPPORTED ={
 "cctv1","cctv2","cctv3","cctv4","cctv5","cctv5p","cctv6","cctv7","cctv8","cctv9","cctv10","cctv13","cctv8k",
+"cctv14","cctv15","cctv16","cctv17","cctv4k","cctv164k","cctvdyjc","cctvhjjc",
 "cgtn","cgtnfr","cgtnru","cgtnar","cgtnes","cgtndoc","cetv1","guoxue",
 "bjws","jsws","dfws","zjws","hnws","hbws","gdws","gxws",
 "hljws","hainanws","cqws","szws","scws","henanws","dnws",
@@ -5207,6 +5586,7 @@ class Handler (BaseHTTPRequestHandler ):
             "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
             "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
             "device_guard":(resolver .high_bitrate_guard_status ()if resolver else {}),
+            "bk_catchup":bk_catchup_status (),
             "lines":_line_health_snapshot (),
             "official_epg":_official_epg_status (),
             "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
@@ -5750,14 +6130,29 @@ class Handler (BaseHTTPRequestHandler ):
             ch .req_proto =proto if proto in ('http','https')else 'http'
             if catchup_times and (canonical in TIMESHIFT_SUPPORTED ):
                 start_ts ,end_ts =catchup_times 
-                try :
-                    pl =fetch_jce_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =lambda :_is_socket_closed (self .connection ))
-                    self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only )
+                _pl =None 
+                _jce_err =None 
+                if _jce_15006_active ():
+                    _jce_err =JceGatewayBlocked ('JCE 15006 保护期内跳过 25312 时移请求')
+                else :
+                    try :
+                        _pl =fetch_jce_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =lambda :_is_socket_closed (self .connection ))
+                    except JceClientDisconnected :
+                        return 
+                    except Exception as e :
+                        _jce_err =e 
+                if not _pl and BK_CATCHUP_ENABLED :
+                    try :
+                        _pl =fetch_bk_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =lambda :_is_socket_closed (self .connection ))
+                    except JceClientDisconnected :
+                        return 
+                    except Exception as e :
+                        log (f'[{canonical }] BK 回看获取失败: {e }',min_interval =10.0 )
+                if _pl and '#EXTM3U' in _pl :
+                    self ._send (200 ,_pl ,'application/vnd.apple.mpegurl',head_only =head_only )
                     return 
-                except JceClientDisconnected :
-                    return
-                except Exception as e :
-                    log (f'[{canonical }] 时移获取失败: {e }，回退直播',min_interval =10.0 )
+                if _jce_err :
+                    log (f'[{canonical }] 时移获取失败: {_jce_err }，回退直播',min_interval =10.0 )
             # cctv6 的伴生引擎线路走移动 CDN（YiDong, encrypt=0）是干净的直播流，
             # 比 JCE 时移更实时、也不占用 JCE 的 IP 限流配额，优先使用；引擎不可用时再走 JCE。
             if canonical == 'cctv6':
