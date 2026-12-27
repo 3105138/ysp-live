@@ -1,0 +1,48 @@
+name: auto-release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create missing releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tags="${GITHUB_REF_NAME}"
+          else
+            tags="$(git tag -l 'v*' --sort=creatordate)"
+          fi
+          for t in ${tags}; do
+            if gh release view "${t}" >/dev/null 2>&1; then
+              echo "release exists: ${t}"
+              continue
+            fi
+            if [ "$(git cat-file -t "refs/tags/${t}")" = "tag" ]; then
+              echo "creating release from tag notes: ${t}"
+              gh release create "${t}" --title "${t}" --notes-from-tag --verify-tag
+            else
+              echo "creating release with generated notes: ${t}"
+              gh release create "${t}" --title "${t}" --generate-notes --verify-tag
+            fi
+          done
