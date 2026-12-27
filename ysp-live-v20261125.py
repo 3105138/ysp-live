@@ -55,7 +55,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261227d'
+__version__ = '20261227e'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -6824,7 +6824,12 @@ class Handler (BaseHTTPRequestHandler ):
                                  extra_headers ={'X-YSP-Source':'bk-catchup'if _pl_from_bk else 'jce-catchup'})
                     return 
                 if _jce_err :
-                    log (f'[{canonical }] 时移获取失败: {_jce_err }，回退直播',min_interval =10.0 )
+                    log (f'[{canonical }] 时移获取失败: {_jce_err }',min_interval =10.0 )
+                # 两条回看线路都拿不到列表时，不默默退回直播：否则播放器请求历史时间段
+                # 会拿到近实时几片直播窗口，表现为时间条拖不动/跳回当前直播。
+                log (f'[{canonical }] 回看暂不可用（JCE/BK 均失败），返回 503',min_interval =10.0 )
+                self ._send (503 ,f'频道 {ch .name } 回看暂不可用，请稍后重试\n',head_only =head_only )
+                return 
             # cctv6 的伴生引擎线路走移动 CDN（YiDong, encrypt=0）是干净的直播流，
             # 比 JCE 时移更实时、也不占用 JCE 的 IP 限流配额，优先使用；引擎不可用时再走 JCE。
             if canonical == 'cctv6':
