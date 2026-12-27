@@ -55,7 +55,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261227a'
+__version__ = '20261227b'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3508,6 +3508,185 @@ def fetch_bk_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =None ):
             _bk_catchup_inflight .pop (cache_key ,None )
         ev .set ()
 
+# ===== 时移直播（BK/TVK playbacktime 近直播窗口滚动拼流）=====
+# 卫视直播 BK 落 waibao CDN（受出口 IP 403），但 playbacktime 时移窗口走 tlivecloud-playback-cdn /
+# mobilelive-playback（点播 CDN，不受 IP 风控），窗口滞后约 60~100s。按 5s 低频轮询用新 token 取窗口、
+# 按 PROGRAM-DATE-TIME 去重滚动累积，输出滑动窗口直播 m3u8（延迟约 1 分钟），
+# 作为 歌华 → 网页版 → JCE → BK 全部失败后的最后兜底线路；单次轮询失败沿用已有窗口（SWR）。
+TSLIVE_ENABLED =os .environ .get ('YSP_TSLIVE','1').strip ().lower ()not in ('0','false','no','off')
+TSLIVE_OFFSET_SEC =max (5 ,min (180 ,int (os .environ .get ('YSP_TSLIVE_OFFSET','30')or 30 )))
+TSLIVE_WINDOW_SEGS =max (4 ,min (30 ,int (os .environ .get ('YSP_TSLIVE_WINDOW','8')or 8 )))
+TSLIVE_KEEP_SEC =max (40 ,min (600 ,int (os .environ .get ('YSP_TSLIVE_KEEP','120')or 120 )))
+TSLIVE_BLOCK_SEC =1800.0 
+_tslive_block_until ={}
+_tslive_block_lock =threading .Lock ()
+
+def _tslive_mark_blocked (slug ,reason ):
+    with _tslive_block_lock :
+        _tslive_block_until [slug ]=(time .time ()+TSLIVE_BLOCK_SEC ,reason )
+
+def _tslive_blocked_reason (slug ):
+    now =time .time ()
+    with _tslive_block_lock :
+        item =_tslive_block_until .get (slug )
+        if not item :
+            return None 
+        if item [0 ]<=now :
+            _tslive_block_until .pop (slug ,None )
+            return None 
+        return item [1 ]
+
+def tslive_status ():
+    now =time .time ()
+    with _tslive_block_lock :
+        blocked ={k :v [1 ]for k ,v in _tslive_block_until .items ()if v [0 ]>now }
+    active =[]
+    for ch in CHANNEL_MAP .values ():
+        if getattr (ch ,'mode','')=='tslive':
+            with ch .lock :
+                n =len (getattr (ch ,'ts_segments',{})or {})
+                newest =getattr (ch ,'ts_newest_pdt',0.0 )or 0.0 
+            active .append ({'slug':ch .slug ,'segments':n ,
+                             'newest_age_sec':(int (now -newest )if newest else None )})
+    return {'enabled':TSLIVE_ENABLED ,'offset_sec':TSLIVE_OFFSET_SEC ,
+            'window_segs':TSLIVE_WINDOW_SEGS ,'keep_sec':TSLIVE_KEEP_SEC ,
+            'blocked':blocked ,'channels':active }
+
+def _tslive_has_channel (ch ):
+    return bool (TSLIVE_ENABLED and ch and getattr (ch ,'sid','')and getattr (ch ,'pid',''))
+
+def _tslive_merge (ch ,segs ,now_ts ):
+    """把一次窗口抓取结果并入频道滚动缓存：按 (id,pdt) 去重、按 pdt 排序、截断到最近 TSLIVE_KEEP_SEC。"""
+    added =0 
+    with ch .lock :
+        store =ch .ts_segments 
+        for s in segs :
+            pdt =s .get ('pdt')or 0 
+            if not pdt or pdt <now_ts -TSLIVE_KEEP_SEC -60 :
+                continue 
+            key =(s ['id'],pdt )
+            if key in store :
+                continue 
+            store [key ]=[s .get ('dur')or 0.0 ,float (pdt ),s ['url']]
+            added +=1 
+        if not store :
+            return 0 ,0.0 
+        items =sorted (store .items (),key =lambda kv :(kv [1 ][1 ],kv [0 ][0 ]))
+        seen_pdt =set ()
+        keep =[]
+        for k ,v in items :
+            p =int (v [1 ])
+            if p in seen_pdt :
+                continue 
+            seen_pdt .add (p )
+            keep .append ((k ,v ))
+        cutoff =keep [-1 ][1 ][1 ]-TSLIVE_KEEP_SEC 
+        keep =[(k ,v )for k ,v in keep if v [1 ]>=cutoff ]
+        ch .ts_segments ={k :v for k ,v in keep }
+        ch .ts_oldest_pdt =keep [0 ][1 ][1 ]
+        ch .ts_newest_pdt =keep [-1 ][1 ][1 ]
+        base =int (keep [0 ][1 ][1 ])
+        if not ch .ts_base_pdt or base <ch .ts_base_pdt :
+            ch .ts_base_pdt =base 
+    return added ,ch .ts_newest_pdt 
+
+def tslive_refresh (ch ):
+    """时移直播备用线路刷新：用新 token 抓 now-offset 近直播窗口并入滚动缓存。
+    单次失败沿用现有缓存（播放列表 SWR 兜底），连续失败由 refresh_once 尝试其他线路。"""
+    if not TSLIVE_ENABLED :
+        raise RuntimeError ('时移直播已禁用')
+    blocked =_tslive_blocked_reason (ch .slug )
+    if blocked :
+        raise RuntimeError ('时移直播暂不可用: %s'%blocked )
+    now_ts =time .time ()
+    if now_ts <getattr (ch ,'ts_retry_at',0.0 ):
+        raise RuntimeError ('时移直播冷却中')
+    with ch .lock :
+        prev_newest =ch .ts_newest_pdt or 0.0 
+        prev_dur =ch .ts_last_dur or 5.0 
+    target_ts =int (now_ts )-TSLIVE_OFFSET_SEC 
+    try :
+        segs ,_url =_bk_fetch_window (ch ,target_ts )
+    except BkTimeshiftError as e :
+        if e .code in (12 ,25 ,21 ):
+            _tslive_mark_blocked (ch .slug ,('errcode=%d %s'%(e .code ,e .msg ))[:80 ])
+        _line_mark ('tslive',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+        raise 
+    except Exception as e :
+        _line_mark ('tslive',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+        raise 
+    _tslive_merge (ch ,segs ,now_ts )
+    # 缺口回补：缓存最新分片之后、新窗口最早分片之前出现断层时，从断点位置补抓一个窗口
+    pdt_list =[s .get ('pdt')or 0 for s in segs if s .get ('pdt')]
+    oldest_new =min (pdt_list )if pdt_list else 0 
+    if (prev_newest and oldest_new >prev_newest +prev_dur +2.0 
+            and (oldest_new -prev_newest )<TSLIVE_KEEP_SEC ):
+        try :
+            fill_segs ,_ =_bk_fetch_window (ch ,int (prev_newest )+1 )
+            _tslive_merge (ch ,fill_segs ,time .time ())
+        except Exception as e :
+            log (f'[{ch .slug}] 时移直播缺口回补失败: {type(e ).__name__}: {str(e )[:60]}',min_interval =15.0 )
+    newest_segs =sorted (segs ,key =lambda s :s .get ('pdt')or 0 )[-2 :]
+    for s in newest_segs :
+        try :
+            prefetch_ts_segment (s ['url'])
+        except Exception :
+            pass 
+    with ch .lock :
+        ch .ts_last_dur =max ((s .get ('dur')or 0.0 )for s in segs )or 5.0 
+    ch .ts_fail_count =0 
+    ch .ts_retry_at =0.0 
+    ch .ts_last_ok =time .time ()
+    _line_mark ('tslive',True )
+    return True 
+
+def _tslive_playlist_locked (ch ):
+    """在持有 ch.lock 的前提下，由滚动缓存生成滑动窗口直播 m3u8（最近 TSLIVE_WINDOW_SEGS 片）。"""
+    if not ch .ts_segments :
+        return None 
+    items =sorted (ch .ts_segments .items (),key =lambda kv :(kv [1 ][1 ],kv [0 ][0 ]))
+    segs =items [-TSLIVE_WINDOW_SEGS :]
+    if not segs :
+        return None 
+    base =ch .ts_base_pdt or int (segs [0 ][1 ][1 ])
+    first_pdt =segs [0 ][1 ][1 ]
+    max_dur =max ((v [0 ]for _ ,v in segs ),default =5.0 )or 5.0 
+    out =['#EXTM3U','#EXT-X-VERSION:3',
+           '#EXT-X-TARGETDURATION:%d'%int (math .ceil (max_dur )),
+           '#EXT-X-MEDIA-SEQUENCE:%d'%max (0 ,int (first_pdt )-int (base ))]
+    for _k ,v in segs :
+        dur ,pdt ,url =v 
+        try :
+            dt =datetime .datetime .fromtimestamp (pdt ,tz =datetime .timezone (datetime .timedelta (hours =8 )))
+            out .append ('#EXT-X-PROGRAM-DATE-TIME:'+dt .isoformat (timespec ='seconds'))
+        except Exception :
+            pass 
+        out .append ('#EXTINF:%.3f,'%dur )
+        out .append (url )
+    return '\n'.join (out )+'\n'
+
+def _tslive_fallback (ch ):
+    """BK 也失败后的最后兜底：切时移直播线路。成功返回 True；失败恢复原 mode 并返回 False。"""
+    if not _tslive_has_channel (ch ):
+        return False 
+    prev_mode =ch .mode 
+    ch .mode ='tslive'
+    try :
+        ok =tslive_refresh (ch )
+    except Exception as e :
+        ch .mode =prev_mode 
+        log (f'[{ch.slug}] 时移直播备用线路不可用: {type(e).__name__}: {str(e)[:80]}',min_interval =15.0 )
+        return False 
+    if ok :
+        ch .entered_backup_at =time .time ()
+        ch .backup_fail_count =0 
+        ch .last_error =''
+        ch .last_ok =time .time ()
+        log (f'[{ch.slug}] 已回退时移直播线路（延迟约 1 分钟）',min_interval =15.0 )
+        return True 
+    ch .mode =prev_mode 
+    return False 
+
 DEFAULT_CHANNELS =[
 ('cctv1','CCTV-1 综合','2024078201','600001859','fhd'),
 ('cctv2','CCTV-2 财经','2024075401','600001800','fhd'),
@@ -4368,6 +4547,15 @@ class Channel :
         self .bk_retry_at =0.0  # BK 整条线路冷却到期时间（全地址 403 后退避 60s）
         self .bk_playlist =''
         self .gehua_playlist =''
+        # 时移直播（tslive）滚动窗口缓存：key=(分片id,pdt) -> [dur, pdt, url]
+        self .ts_segments ={}
+        self .ts_newest_pdt =0.0 
+        self .ts_oldest_pdt =0.0 
+        self .ts_base_pdt =0 
+        self .ts_last_dur =5.0 
+        self .ts_fail_count =0 
+        self .ts_retry_at =0.0 
+        self .ts_last_ok =0.0 
         self .jce_fail_count =0 
         self .backup_fail_count =0  # 备用线路(歌华/BK)连续失败次数，用于触发回切 JCE 主线路
         self .entered_backup_at =0.0  # 最近一次切入备线(歌华/BK)的时间戳，用于驻留超时主动回切 JCE
@@ -4809,6 +4997,8 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             except Exception as bk_error :
                 ch .last_error =('Gehua: %s; JCE: %s; BK: %s'%(gh_error ,jce_error ,bk_error ))[:160 ]
                 ch .mode ='gehua'
+                if _tslive_fallback (ch ):
+                    return True 
                 return False 
             if ok :
                 ch .backup_fail_count =0 
@@ -4816,10 +5006,12 @@ def _gehua_primary_refresh (ch ,is_foreground ):
                 ch .last_ok =time .time ()
                 log (f'[{ch .slug}] 歌华/JCE 暂不可用，已回退 BK 线路',min_interval=10.0 )
                 return True 
+            if _tslive_fallback (ch ):
+                return True 
             ch .mode ='gehua'
             return False 
         return False 
-    if ch .mode in ('jce','bk','web')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
+    if ch .mode in ('jce','bk','web','tslive')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
         try :
             ok =gehua_refresh (ch )
             if ok :
@@ -4921,6 +5113,8 @@ def _web_primary_refresh (ch ,is_foreground ):
             except Exception as bk_error :
                 ch .last_error =('Web: %s; BK: %s'%(web_error ,bk_error ))[:160]
                 ch .mode ='web'
+                if _tslive_fallback (ch ):
+                    return True
                 return False
             if ok :
                 ch .backup_fail_count =0
@@ -4928,10 +5122,12 @@ def _web_primary_refresh (ch ,is_foreground ):
                 ch .last_ok =time .time ()
                 log (f'[{ch .slug}] 网页版/歌华/JCE 暂不可用，已回退 BK 线路',min_interval=10.0 )
                 return True
+            if _tslive_fallback (ch ):
+                return True
             ch .mode ='web'
             return False
         return False
-    if ch .mode in ('jce','gehua','bk')and time .time ()>=getattr (ch ,'web_retry_at',0.0 ):
+    if ch .mode in ('jce','gehua','bk','tslive')and time .time ()>=getattr (ch ,'web_retry_at',0.0 ):
         try :
             ok =web_refresh (ch )
             if ok :
@@ -5031,19 +5227,25 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
             try :
                 ch .mode = 'bk'
                 ok =bk_refresh (ch )
-                return ok 
+                if ok :
+                    return ok 
             except Exception as bk_error :
                 ch .last_error = ('JCE: %s; Gehua: %s; BK: %s' % (jce_error ,gh_error ,bk_error ))[:160]
-                ch .mode = 'gehua'
-                return False 
+            ch .mode = 'gehua'
+            if _tslive_fallback (ch ):
+                return True
+            return False 
     ch .mode = 'bk'
     log (f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
     try :
         ok =bk_refresh (ch )
-        return ok 
+        if ok :
+            return ok 
     except Exception as bk_error :
         ch .last_error = ('JCE: %s; BK: %s' % (jce_error ,bk_error ))[:120]
-        return False 
+    if _tslive_fallback (ch ):
+        return True
+    return False 
 def refresh_once (ch ,is_foreground :bool =False ):
     # 三条线路按优先级兜底：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # 歌华未覆盖的频道（央视、CETV-1、国学频道等）保持 JCE ↔ BK 双向兜底。
@@ -5130,9 +5332,93 @@ def refresh_once (ch ,is_foreground :bool =False ):
                     time .sleep (cd_rem +0.2 )
                 ok =_try_recover_primary (ch ,is_foreground =is_foreground )
                 if not ok :
+                    if _tslive_fallback (ch ):
+                        ch .backup_fail_count =0 
+                        return True 
                     return False 
             else :
+                if _tslive_fallback (ch ):
+                    ch .backup_fail_count =0 
+                    return True 
                 return False
+    elif ch.mode == 'tslive':
+        # 时移直播备用线路日常刷新：滑动窗口由 tslive_refresh 持续追加，SWR 由播放列表缓存承担。
+        # 驻留超时且主线路/JCE 可回切时主动回切（与 bk/gehua 备线一致）；连续失败尝试切其他线路。
+        cd_rem0 = global_jce_gate.cooldown_remaining()
+        stay_sec = time.time() - getattr(ch, 'entered_backup_at', 0.0)
+        if (JCE_RECOVER_ENABLED and cd_rem0 <= 0.0 and not _jce_15006_active()
+                and stay_sec >= BACKUP_MAX_STAY_SEC and ch.slug not in FORCE_BK):
+            ch.entered_backup_at = time.time()
+            if _try_recover_primary(ch, is_foreground=is_foreground):
+                ch.entered_backup_at = 0.0
+                ch.ts_fail_count = 0
+                ch.last_error = ''
+                ch.last_ok = time.time()
+                return True
+        try:
+            ok = tslive_refresh(ch)
+        except JceClientDisconnected:
+            return False
+        except Exception as ts_err:
+            ch.last_error = ('TSLive: %s: %s' % (type(ts_err).__name__, str(ts_err)))[:120]
+            ok = False
+        if ok:
+            ch.ts_fail_count = 0
+            ch.backup_fail_count = 0
+            ch.last_error = ''
+            ch.last_ok = time.time()
+            return True
+        ch.ts_fail_count = int(getattr(ch, 'ts_fail_count', 0) or 0) + 1
+        log(f'[{ch.slug}] 时移直播刷新失败 ({ch.ts_fail_count}): {ch.last_error}', min_interval=15.0)
+        if ch.ts_fail_count >= 2:
+            # 时移窗口连续失败：按 网页版 → 歌华 → BK 尝试切到其他备用线路
+            if _has_web(ch):
+                try:
+                    ch.mode = 'web'
+                    if web_refresh(ch):
+                        ch.ts_fail_count = 0
+                        ch.last_error = ''
+                        ch.last_ok = time.time()
+                        log(f'[{ch.slug}] 时移直播不可用，已切回央视频网页版线路', min_interval=15.0)
+                        return True
+                except JceClientDisconnected:
+                    ch.mode = 'tslive'
+                    return False
+                except Exception:
+                    pass
+                ch.mode = 'tslive'
+            if _has_gehua(ch):
+                try:
+                    ch.mode = 'gehua'
+                    ok_gh = gehua_refresh(ch)
+                    _backup_record(ok_gh)
+                    if ok_gh:
+                        ch.ts_fail_count = 0
+                        ch.last_error = ''
+                        ch.last_ok = time.time()
+                        log(f'[{ch.slug}] 时移直播不可用，已切回歌华线路', min_interval=15.0)
+                        return True
+                except JceClientDisconnected:
+                    ch.mode = 'tslive'
+                    return False
+                except Exception:
+                    pass
+                ch.mode = 'tslive'
+            try:
+                ch.mode = 'bk'
+                if bk_refresh(ch):
+                    ch.ts_fail_count = 0
+                    ch.last_error = ''
+                    ch.last_ok = time.time()
+                    log(f'[{ch.slug}] 时移直播不可用，已切回 BK 线路', min_interval=15.0)
+                    return True
+            except JceClientDisconnected:
+                ch.mode = 'tslive'
+                return False
+            except Exception:
+                pass
+            ch.mode = 'tslive'
+        return False
     elif ch.mode == 'web':
         # 歌华主线路回退到网页版线路后的日常刷新（网页版主线路频道已在上方 _web_primary_refresh 处理）。
         try:
@@ -5163,13 +5449,16 @@ def refresh_once (ch ,is_foreground :bool =False ):
             try:
                 ch.mode = 'bk'
                 ok = bk_refresh(ch)
-                return bool(ok)
+                if ok:
+                    return True
             except JceClientDisconnected:
                 return False
             except Exception as bk_err:
-                ch.mode = 'web'
                 ch.last_error = ('Web: %s; BK: %s' % (web_err, bk_err))[:160]
-                return False
+            ch.mode = 'web'
+            if _tslive_fallback(ch):
+                return True
+            return False
     else:
         try:
             ok = jce_refresh(ch, is_foreground=is_foreground)
@@ -5214,7 +5503,7 @@ def refresh_loop (ch ):
         # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
         # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
         # 歌华/BK 备用线路同样在无人观看时暂停，避免空闲频道持续刷 403 抢占全局流控与换台速度。
-        if ch.mode in ('jce', 'gehua', 'bk', 'web'):
+        if ch.mode in ('jce', 'gehua', 'bk', 'web', 'tslive'):
             idle_gap =time .time ()-ch .last_access 
             if idle_gap >12.0 :
                 time .sleep (0.5 )
@@ -5229,8 +5518,8 @@ def refresh_loop (ch ):
             build_playlist (ch ,holdback =True )
         fails =0 if ok else fails +1 
         # 备线熔断时保持短轮询，避免 30s 退避拖慢驻留超时回切 JCE；
-        # 主线路正常时仍按原退避策略，避免无谓重试。
-        if fails >=3 and not (ch .mode in ('bk','gehua')and backup_down ()):
+        # 主线路正常时仍按原退避策略，避免无谓重试。时移直播失败也按 5s 重试，保持滚动窗口连续。
+        if fails >=3 and ch.mode != 'tslive' and not (ch .mode in ('bk','gehua')and backup_down ()):
             time .sleep (30 )
         else :
             time .sleep (2.0 if ch .mode == 'web' else REFRESH_INTERVAL )
@@ -5253,7 +5542,7 @@ def ensure_channel (ch ):
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
             idle_age =now -ch .last_ok 
-            cache_stale =idle_age >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist )and (not ch .gehua_playlist )and (not ch .web_playlist ))
+            cache_stale =idle_age >IDLE_TIMEOUT or (not ch.segments and (not ch .bk_playlist )and (not ch .gehua_playlist )and (not ch .web_playlist )and (not ch .ts_segments ))
             # 空闲重播秒开：停看超过 IDLE_TIMEOUT 但仍在 REPLAY_REUSE_MAX_AGE 内、
             # 且留有旧 JCE 分片缓冲与已下发播放列表时，不清空、不阻塞等 JCE 重新签名，
             # 让播放器先用旧列表起播；后台线程随后拉新时移窗口并平滑追加新片。
@@ -5265,6 +5554,7 @@ def ensure_channel (ch ):
             )
             jce_stale =(not replay_reuse )and ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
             web_stale =(not replay_reuse )and ch .mode == 'web' and bool (ch .web_playlist )and (now - ch .last_ok )> 3.0
+            ts_stale =(not replay_reuse )and ch .mode == 'tslive' and bool (ch .ts_segments )and (now - ch .last_ok )> 3.0
             if cache_stale and not replay_reuse :
                 ch .segments .clear ()
                 ch .order .clear ()
@@ -5273,13 +5563,19 @@ def ensure_channel (ch ):
                 ch .bk_playlist =''
                 ch .gehua_playlist =''
                 ch .web_playlist =''
+                ch .ts_segments .clear ()
+                ch .ts_newest_pdt =0.0
+                ch .ts_oldest_pdt =0.0
+                ch .ts_base_pdt =0
+                ch .ts_last_dur =5.0
+                ch .ts_fail_count =0
                 ch .jce_fail_count =0
                 # 空闲超时后的新会话重新从主线路开始（FORCE_BK 强制 BK 的频道保持不变）
                 _reset_to_default(ch)
                 need_fetch =True 
             else :
                 need_fetch =False 
-            if need_fetch or thread_dead or jce_stale or web_stale :
+            if need_fetch or thread_dead or jce_stale or web_stale or ts_stale :
                 ch ._starting =True 
             else :
                 return 
@@ -5295,8 +5591,11 @@ def ensure_channel (ch ):
         elif web_stale :
             # 网页版线路窗口短（3~5 片），空闲恢复或列表稍旧时同步换新窗口，避免播放器拿到过期列表跳片。
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =4.0 )
+        elif ts_stale :
+            # 时移直播滑动窗口：稍旧时同步追一次窗口（最多等 4 秒），拿不到先沿用旧列表。
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =4.0 )
         with ch .lock :
-            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist or ch .web_playlist )
+            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist or ch .web_playlist or ch .ts_segments )
         if thread_dead and has_data :
             ch .thread =threading .Thread (target =refresh_loop ,args =(ch ,),daemon =True )
             ch .thread .start ()
@@ -5305,6 +5604,13 @@ def ensure_channel (ch ):
             ch ._starting =False 
 def build_playlist (ch ,holdback :bool =True ):
     with ch .lock :
+        if ch.mode == 'tslive':
+            res =_tslive_playlist_locked (ch )
+            if res :
+                ch .last_built_playlist =res 
+                ch.last_built_source = 'tslive'
+                ch .last_built_time =time .time ()
+            return res 
         if ch.mode == 'gehua' and ch.gehua_playlist:
             res =ch .gehua_playlist 
             if res :
@@ -5587,6 +5893,7 @@ class Handler (BaseHTTPRequestHandler ):
             "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
             "device_guard":(resolver .high_bitrate_guard_status ()if resolver else {}),
             "bk_catchup":bk_catchup_status (),
+            "tslive":tslive_status (),
             "lines":_line_health_snapshot (),
             "official_epg":_official_epg_status (),
             "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
@@ -6201,6 +6508,9 @@ class Handler (BaseHTTPRequestHandler ):
                 cached_age =now_ts -ch .last_built_time 
                 refresh_thread_alive =bool(ch.thread and ch.thread.is_alive())
                 refresh_recent =bool(ch.last_ok and (now_ts - ch.last_ok) <= max(10.0, REFRESH_INTERVAL * 2.5))
+            if cached_source == 'tslive':
+                # 时移直播：单次轮询失败（CDN 偶发 RST）不影响已累积的滑动窗口，30s 内继续 SWR 返回旧列表
+                refresh_recent = bool(refresh_thread_alive and (now_ts - ch.last_built_time) <= 30.0)
             # 只复用仍在后台持续刷新的播放列表。
             # 空闲线程已退出或上游刷新停滞时，不能把旧 m3u8 直接交给首次播放请求；
             # 否则首次点击拿到过期分片，第二次重试才触发真正拉流。
@@ -6217,6 +6527,9 @@ class Handler (BaseHTTPRequestHandler ):
                 swr_age =5.0 
             if cached_source == 'web':
                 swr_age =min (swr_age ,3.0 )
+            elif cached_source == 'tslive':
+                # 时移直播低频刷新（约 5s 一次）：旧列表先返回，后台异步追新窗口
+                swr_age =max (swr_age ,30.0 )
             if (cached_pl and cached_age <swr_age and refresh_thread_alive and refresh_recent
                     and '#EXTM3U' in cached_pl):
                 if cached_age >3.0 and 'trigger_background_refresh'in globals ():
