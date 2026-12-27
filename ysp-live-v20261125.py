@@ -55,7 +55,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261227c'
+__version__ = '20261227d'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2102,6 +2102,10 @@ def jce_proxy_playlist (text :str ,origin :str )->str :
         else :
             out .append (line )
     return ''.join ((ln +'\n'for ln in out ))
+def catchup_proxy_playlist (text :str ,origin :str )->str :
+    """把 BK 回看列表分片 URL 包成网关 /proxy.ts?= 中转地址：
+    由网关对上游点播 CDN 的分片截断做 Range 自动续传与整片缓存。"""
+    return jce_proxy_playlist (text ,origin )
 def proxy_ts_token (url :str ):
     if '?'not in url :
         return None 
@@ -4546,6 +4550,86 @@ class TsSegmentConnPool :
         try :conn .close ()
         except Exception :pass 
 global_ts_conn_pool =TsSegmentConnPool ()
+# 上游点播 CDN（tlivecloud-playback-cdn / mobilelive-playback）对回看分片偶发只发首
+# 256KB 便 RST，播放器因此表现为“一段一段跳跃式播放”。网关按 Content-Range 总长检测
+# 截断，并用 Range: bytes=<断点>- 续传拼接为完整分片后入 RAM 缓存。
+# YSP_PROXY_TS_RESUME=0 可关闭该续传，YSP_PROXY_TS_RESUME_ROUNDS / _SEC 可调上限。
+PROXY_TS_RESUME_ENABLED =os .environ .get ('YSP_PROXY_TS_RESUME','1').strip ().lower ()not in ('0','false','no','off')
+PROXY_TS_MAX_BYTES =35 *1024 *1024 
+PROXY_TS_RESUME_MAX_ROUNDS =max (4 ,min (80 ,int (os .environ .get ('YSP_PROXY_TS_RESUME_ROUNDS','40')or 40 )))
+PROXY_TS_RESUME_MAX_SEC =float (os .environ .get ('YSP_PROXY_TS_RESUME_SEC','30')or 30 )
+def proxy_ts_range_total (headers :dict )->int :
+    """从 Content-Range: bytes a-b/total 中取 total；无 Content-Range 返回 0。"""
+    cr =headers .get ('Content-Range')or headers .get ('content-range')or ''
+    if '/'in cr :
+        try :return int (cr .rsplit ('/',1 )[1 ])
+        except ValueError :pass 
+    return 0 
+def proxy_ts_resume_truncated (request_headers :dict ,body_buffer :bytearray ,expected_len :int ,
+                               pool_key ,is_https :bool ,host :str ,port :int ,target :str ):
+    """对已截断的分片按断点 Range 续传，原地追加 body_buffer。
+    返回 (bytes, 续传轮数, 是否达到 expected_len)。"""
+    total =len (body_buffer )
+    if expected_len <=0 or total >=expected_len :
+        return bytes (body_buffer ),0,True 
+    rounds =0 
+    empty_streak =0 
+    deadline =time .monotonic ()+PROXY_TS_RESUME_MAX_SEC 
+    while total <expected_len and rounds <PROXY_TS_RESUME_MAX_ROUNDS and time .monotonic ()<deadline :
+        rounds +=1 
+        start =total 
+        conn =None 
+        got =0 
+        r_headers =dict (request_headers )
+        r_headers ['Range']=f'bytes={start }-'
+        try :
+            conn =global_ts_conn_pool .acquire (pool_key ,30 ,is_https )
+            conn .request ('GET',target ,headers =r_headers )
+            resp =conn .getresponse ()
+            if resp .status ==416 :
+                empty_streak +=1 
+                if empty_streak >=3 :break 
+                continue 
+            if resp .status not in (200 ,206):
+                break 
+            if resp .status ==206 :
+                cr =resp .getheader ('Content-Range')or ''
+                cr_start =None 
+                m_cr =re .match (r'bytes\s+(\d+)-',cr ,re .I )
+                if m_cr :
+                    cr_start =int (m_cr .group (1 ))
+                if cr_start !=start :
+                    # 上游未按断点返回，丢弃本轮，避免拼出损坏分片
+                    break 
+                cr_total =proxy_ts_range_total ({'Content-Range':cr })
+                if cr_total >0 :
+                    expected_len =cr_total 
+            while True :
+                try :
+                    chunk =resp .read (262144 )
+                except (OSError ,http .client .HTTPException ):
+                    break 
+                if not chunk :break 
+                if len (body_buffer )+len (chunk )>PROXY_TS_MAX_BYTES :
+                    body_buffer .clear ()
+                    return b'' ,rounds ,False 
+                body_buffer .extend (chunk )
+                got +=len (chunk )
+                total +=len (chunk )
+                if total >=expected_len :break 
+        except (OSError ,http .client .HTTPException ):
+            empty_streak +=1 
+            if empty_streak >=3 :break 
+        finally :
+            if conn is not None :
+                conn ._ysp_will_close =True 
+                global_ts_conn_pool .release (pool_key ,conn ,False )
+        if got >0 :
+            empty_streak =0 
+        else :
+            empty_streak +=1 
+            if empty_streak >=3 :break 
+    return bytes (body_buffer ),rounds ,total >=expected_len 
 # 分片后台预取：在 jce_refresh 拿到新分片 URL 时提前把分片拉进 RAM 缓存，
 # 让 CDN 对新 URL 的冷回源开销(~0.5s)由网关后台承担，播放器随后请求即 HIT。
 # YSP_TS_PREFETCH=0 可关闭回退。
@@ -4587,20 +4671,25 @@ def prefetch_ts_segment (real_url :str )->None :
             resp =conn .getresponse ()
             if resp .status not in (200 ,206):
                 return 
+            pass_headers ={}
+            for k ,v in resp .getheaders ():
+                if k .lower ()in ('content-type','accept-ranges','content-length','content-range'):
+                    pass_headers [k ]=v 
             buf =bytearray ()
             oversized =False 
             while True :
-                chunk =resp .read (262144 )
+                try :chunk =resp .read (262144 )
+                except (OSError ,http .client .HTTPException ):break 
                 if not chunk :break 
-                if len (buf )+len (chunk )>35 *1024 *1024 :
+                if len (buf )+len (chunk )>PROXY_TS_MAX_BYTES :
                     oversized =True ;break 
                 buf .extend (chunk )
             reusable =bool (getattr (resp ,'will_close',True ))==False 
-            if not oversized and buf :
-                pass_headers ={}
-                for k ,v in resp .getheaders ():
-                    if k .lower ()in ('content-type','accept-ranges','content-length'):
-                        pass_headers [k ]=v 
+            expected_len =proxy_ts_range_total (pass_headers )or int (pass_headers .get ('Content-Length')or 0 )
+            if not oversized and buf and PROXY_TS_RESUME_ENABLED and expected_len >0 and len (buf )<expected_len :
+                full_bytes ,_ ,_complete =proxy_ts_resume_truncated (headers ,buf ,expected_len ,pool_key ,is_https ,host ,port ,target )
+                buf =bytearray (full_bytes )
+            if not oversized and buf and (expected_len <=0 or len (buf )>=expected_len ):
                 global_ts_cache .set (real_url ,bytes (buf ),pass_headers )
         except Exception :
             pass 
@@ -6397,7 +6486,7 @@ class Handler (BaseHTTPRequestHandler ):
                             if kl in ('content-type','content-range','accept-ranges','content-length','location'):
                                 resp_headers_to_pass [k ]=v 
                         break 
-                    except (http .client .RemoteDisconnected ,http .client .BadStatusLine ,ConnectionResetError ,BrokenPipeError ):
+                    except (OSError ,http .client .HTTPException ):
                         conn ._ysp_will_close =True 
                         global_ts_conn_pool .release (pool_key ,conn ,False )
                         conn =None 
@@ -6452,15 +6541,25 @@ class Handler (BaseHTTPRequestHandler ):
                     body_buffer =bytearray ()
                     is_oversized =False 
                     while True :
-                        chunk =resp .read (262144 )
+                        try :chunk =resp .read (262144 )
+                        except (OSError ,http .client .HTTPException ):break 
                         if not chunk :break 
-                        if len (body_buffer )+len (chunk )<=35 *1024 *1024 :
+                        if len (body_buffer )+len (chunk )<=PROXY_TS_MAX_BYTES :
                             body_buffer .extend (chunk )
                         else :
                             is_oversized =True ;body_buffer .clear ();break 
-                    full_bytes =bytes (body_buffer )
+                    expected_len =proxy_ts_range_total (resp_headers_to_pass )or upstream_len 
+                    resume_rounds =0 
+                    if (not is_oversized and PROXY_TS_RESUME_ENABLED and upstream_len >0
+                            and expected_len >0 and len (body_buffer )<expected_len ):
+                        full_bytes ,resume_rounds ,_complete =proxy_ts_resume_truncated (
+                            headers ,body_buffer ,expected_len ,pool_key ,is_https ,host ,port ,target )
+                        if resume_rounds :
+                            log (f'[proxy.ts] 回源截断自动续传 {host }: {len (full_bytes )}/{expected_len } ({resume_rounds }轮)',min_interval =10.0 )
+                    else :
+                        full_bytes =bytes (body_buffer )
                     total =len (full_bytes )
-                    if not is_oversized and full_bytes and (upstream_len ==0 or total ==upstream_len ):
+                    if not is_oversized and full_bytes and (expected_len ==0 or total >=expected_len ):
                         global_ts_cache .set (real_url ,full_bytes ,resp_headers_to_pass )
                     rng =parse_ts_byte_range (range_header ,total )
                     if rng is False :
@@ -6696,6 +6795,7 @@ class Handler (BaseHTTPRequestHandler ):
             if catchup_times and (canonical in TIMESHIFT_SUPPORTED ):
                 start_ts ,end_ts =catchup_times 
                 _pl =None 
+                _pl_from_bk =False 
                 _jce_err =None 
                 if _jce_15006_active ():
                     _jce_err =JceGatewayBlocked ('JCE 15006 保护期内跳过 25312 时移请求')
@@ -6709,12 +6809,19 @@ class Handler (BaseHTTPRequestHandler ):
                 if not _pl and BK_CATCHUP_ENABLED :
                     try :
                         _pl =fetch_bk_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =lambda :_is_socket_closed (self .connection ))
+                        if _pl and '#EXTM3U'in _pl :
+                            _pl_from_bk =True 
                     except JceClientDisconnected :
                         return 
                     except Exception as e :
                         log (f'[{canonical }] BK 回看获取失败: {e }',min_interval =10.0 )
                 if _pl and '#EXTM3U' in _pl :
-                    self ._send (200 ,_pl ,'application/vnd.apple.mpegurl',head_only =head_only )
+                    # BK 回看分片经网关中转：由 /proxy.ts 做上游截断检测与 Range 自动续传，
+                    # 解决播放器“一段一段跳跃式播放”。YSP_PROXY_TS_RESUME=0 可关闭续传。
+                    if _pl_from_bk :
+                        _pl =catchup_proxy_playlist (_pl ,f"{ch .req_proto }://{ch .req_host }")
+                    self ._send (200 ,_pl ,'application/vnd.apple.mpegurl',head_only =head_only ,
+                                 extra_headers ={'X-YSP-Source':'bk-catchup'if _pl_from_bk else 'jce-catchup'})
                     return 
                 if _jce_err :
                     log (f'[{canonical }] 时移获取失败: {_jce_err }，回退直播',min_interval =10.0 )
