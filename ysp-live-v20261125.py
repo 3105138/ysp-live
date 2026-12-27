@@ -54,7 +54,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261225c'
+__version__ = '20261225d'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -896,6 +896,9 @@ class ResolverState :
         self .last_device_wipe_at =0.0 
         self .device_wipe_day =''
         self .device_wipe_count =0 
+        # 预览保护状态（仅内存，不持久化）：最近 m3u8 请求记录 / 当前身份窗口内成功高码率的频道
+        self .playlist_request_log :list [tuple [float ,str ]]=[]
+        self .high_bitrate_ok_channels :dict [str ,float ]={}
     @property 
     def app_session (self ):
         return self .sessions .get (0 )or (list (self .sessions .values ())[0 ]if self .sessions else None )
@@ -1128,6 +1131,73 @@ class Resolver :
                 self .state .zap_pending_channels .discard (channel )
                 if self .state .zap_pending ==channel :
                     self .state .zap_pending =''
+    # ---- 预览保护：IPTV 播放器打开时可能一次性预览全部频道（每个频道只拉一次 m3u8），
+    # 同一设备身份短时间最多约 10 个频道的高码率地址（第 11 个起返回 400），
+    # 因此识别预览批量请求/限制窗口内高码率频道数，非播放中的预览请求跳过高码率，
+    # 不触发 400、不消耗每日 5 次的自动换身份额度；真正播放（重复拉 m3u8）的频道放行。
+    def _preview_storm_locked (self ,now :float )->bool :
+        cutoff =now -max (1.0 ,PREVIEW_STORM_WINDOW_SEC )
+        chans ={c for ts ,c in self .state .playlist_request_log if ts >=cutoff }
+        return len (chans )>=max (2 ,PREVIEW_STORM_CHANNELS )
+    def _playback_active_locked (self ,channel :str ,now :float )->bool :
+        # 真正播放：30s 内同一频道重复拉 m3u8 且最近两次间隔 >=2s（播放器按分片时长周期刷新）；
+        # 预览器对单个频道的快速重试（<2s）不算播放。
+        cutoff =now -30.0 
+        ts_list =[ts for ts ,c in self .state .playlist_request_log if c ==channel and ts >=cutoff ]
+        if len (ts_list )>=2 and (ts_list [-1 ]-ts_list [-2 ])>=2.0 :
+            return True 
+        return False 
+    def note_playlist_request (self ,channel :str )->bool :
+        now =now_f64 ()
+        with self .state_lock :
+            req_log =self .state .playlist_request_log 
+            req_log .append ((now ,channel ))
+            cutoff =now -60.0 
+            if req_log and req_log [0 ][0 ]<cutoff :
+                req_log [:] =[(ts ,c )for ts ,c in req_log if ts >=cutoff ]
+            return self ._playback_active_locked (channel ,now )
+    def allow_high_bitrate (self ,channel :str ,playback_active :bool =False )->bool :
+        now =now_f64 ()
+        with self .state_lock :
+            ok =self .state .high_bitrate_ok_channels 
+            cutoff =now -max (30.0 ,DEVICE_CHANNEL_WINDOW_SEC )
+            for c in [c for c ,ts in ok .items ()if ts <cutoff ]:
+                ok .pop (c ,None )
+            if playback_active :
+                # 真正播放的频道优先放行，不受预览风暴/配额限制
+                ok [channel ]=now 
+                return True 
+            if self ._preview_storm_locked (now ):
+                return False 
+            if channel in ok :
+                return True 
+            if len (ok )<max (1 ,DEVICE_CHANNEL_BUDGET ):
+                # 放行即预占配额：并发预览请求不会同时越过配额检查导致超限
+                ok [channel ]=now 
+                return True 
+            return False 
+    def note_high_bitrate_ok (self ,channel :str ):
+        now =now_f64 ()
+        with self .state_lock :
+            ok =self .state .high_bitrate_ok_channels 
+            cutoff =now -max (30.0 ,DEVICE_CHANNEL_WINDOW_SEC )
+            for c in [c for c ,ts in ok .items ()if ts <cutoff ]:
+                ok .pop (c ,None )
+            ok [channel ]=now 
+    def should_rotate_identity_on_400 (self ,channel :str )->bool :
+        now =now_f64 ()
+        with self .state_lock :
+            if self ._preview_storm_locked (now )and not self ._playback_active_locked (channel ,now ):
+                return False 
+            return True 
+    def high_bitrate_guard_status (self )->dict :
+        now =now_f64 ()
+        with self .state_lock :
+            cutoff =now -max (30.0 ,DEVICE_CHANNEL_WINDOW_SEC )
+            ok_cnt =len ([1 for ts in self .state .high_bitrate_ok_channels .values ()if ts >=cutoff ])
+            return {'preview_storm':self ._preview_storm_locked (now ),
+                    'window_channels':ok_cnt ,'budget':max (1 ,DEVICE_CHANNEL_BUDGET ),
+                    'window_sec':int (max (30.0 ,DEVICE_CHANNEL_WINDOW_SEC ))}
     def rotate_device_on_400 (self ,reason :str )->bool :
         now =now_f64 ()
         with self .state_lock :
@@ -1150,6 +1220,8 @@ class Resolver :
             self .state .playlist_cache .clear ()
             self .state .channel_failures .clear ()
             self .state .channel_last_access .clear ()
+            self .state .playlist_request_log .clear ()
+            self .state .high_bitrate_ok_channels .clear ()
         create_and_save_new_device (target )
         log (f'[设备] 检测到 400 ({reason })，旧身份已废弃，换新设备身份 (5分钟内仅一次，今日第 {wipe_no } 次)')
         return True 
@@ -1272,7 +1344,12 @@ class Resolver :
                 entry =self .refresh_channel_controlled (channel )
             except YsptpError as err :
                 err_text =str (err )
-                if 'HTTP 400'in err_text and self .rotate_device_on_400 (channel +':'+err_text [:60 ]):
+                _allow_rot =True 
+                if 'HTTP 400'in err_text :
+                    _allow_rot =self .should_rotate_identity_on_400 (channel )
+                    if not _allow_rot :
+                        log ('[设备] 预览批量请求期间检测到 400，暂不更换设备身份（保护每日换身份额度）',min_interval =60.0 )
+                if 'HTTP 400'in err_text and _allow_rot and self .rotate_device_on_400 (channel +':'+err_text [:60 ]):
                     try :
                         entry =self .refresh_channel_controlled (channel )
                     except Exception :
@@ -1835,6 +1912,7 @@ class Resolver :
             try :
                 body ,_content_type ,_probe =self .fetch_playlist (entry ,proxy_origin )
                 self .clear_channel_cooldown (channel )
+                self .note_high_bitrate_ok (channel )
                 return body 
             except YsptpError as e :
                 err_str =str (e )
@@ -2510,6 +2588,13 @@ def _wrap (cmd ,body ,reqid ,id_obj :dict |None =None ):
 JCE_15006_HOLD_SEC =float (os .environ .get ('YSP_JCE_15006_HOLD_SEC','3600')or 3600 )
 JCE_15006_PROBE_INTERVAL_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_SEC','300')or 300 )
 JCE_15006_PROBE_MAX_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_MAX_SEC','3600')or 3600 )
+# 预览保护：同一设备身份短时间最多约 10 个频道高码率地址（第 11 个起 400）。
+# 窗口内成功频道数达到 BUDGET 后非播放中的新频道暂缓；PREVIEW_STORM_WINDOW_SEC 内
+# 不同频道 m3u8 请求数达到 PREVIEW_STORM_CHANNELS 视为预览批量请求，直接跳过高码率。
+DEVICE_CHANNEL_BUDGET =int (os .environ .get ('YSP_DEVICE_CHANNEL_BUDGET','9')or 9 )
+DEVICE_CHANNEL_WINDOW_SEC =float (os .environ .get ('YSP_DEVICE_CHANNEL_WINDOW_SEC','600')or 600 )
+PREVIEW_STORM_CHANNELS =int (os .environ .get ('YSP_PREVIEW_STORM_CHANNELS','5')or 5 )
+PREVIEW_STORM_WINDOW_SEC =float (os .environ .get ('YSP_PREVIEW_STORM_WINDOW_SEC','10')or 10 )
 _jce_15006_until =0.0 
 _jce_15006_lock =threading .RLock ()
 _jce_15006_state_path =''
@@ -5121,6 +5206,7 @@ class Handler (BaseHTTPRequestHandler ):
             "web":(_yspweb .status ()if _yspweb else {"provider":"yspweb","channels":0}),
             "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
             "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
+            "device_guard":(resolver .high_bitrate_guard_status ()if resolver else {}),
             "lines":_line_health_snapshot (),
             "official_epg":_official_epg_status (),
             "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
@@ -5681,6 +5767,13 @@ class Handler (BaseHTTPRequestHandler ):
                     self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
                     return 
             if canonical in active_backend_channels and resolver_ready ()and (resolver is not None ):
+                _playback_active =resolver .note_playlist_request (canonical )
+                _allow_hi =resolver .allow_high_bitrate (canonical ,_playback_active )
+                if not _allow_hi :
+                    log ('[设备] 预览批量请求保护：暂时跳过该频道高码率（不触发 400、不消耗换身份额度）',min_interval =30.0 )
+                    # 直接快速失败，不进入 JCE/BK 回退：避免把频道标记为冷却、也不去打 BK(403)
+                    self ._send (503 ,'频道 %s 预览保护中，点开播放后自动恢复高码率\n'%ch .name ,head_only =head_only )
+                    return 
                 if not resolver .is_channel_in_cooldown (canonical ):
                     try :
                         host =self .headers .get ('Host',f'localhost:{server_port }')
