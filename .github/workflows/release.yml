@@ -28,19 +28,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          git fetch --tags --force --quiet origin
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tags="${GITHUB_REF_NAME}"
           else
             tags="$(git tag -l 'v*' --sort=creatordate)"
           fi
           for t in ${tags}; do
+            notes="$(git tag -l --format='%(contents)' "${t}" 2>/dev/null || true)"
             if gh release view "${t}" >/dev/null 2>&1; then
+              if [ -n "${notes}" ]; then
+                body="$(gh release view "${t}" --json body --jq '.body')"
+                case "${body}" in
+                  "**Full Changelog**"*)
+                    echo "fixing release notes from tag: ${t}"
+                    gh release edit "${t}" --notes "${notes}"
+                    ;;
+                esac
+              fi
               echo "release exists: ${t}"
               continue
             fi
-            if [ "$(git cat-file -t "refs/tags/${t}")" = "tag" ]; then
+            if [ -n "${notes}" ]; then
               echo "creating release from tag notes: ${t}"
-              gh release create "${t}" --title "${t}" --notes-from-tag --verify-tag
+              gh release create "${t}" --title "${t}" --notes "${notes}" --verify-tag
             else
               echo "creating release with generated notes: ${t}"
               gh release create "${t}" --title "${t}" --generate-notes --verify-tag
