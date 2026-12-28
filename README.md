@@ -49,6 +49,8 @@ docker run -d --name ysp-live --network host \
   --restart unless-stopped tmxkweb/ysp-live:latest
 ```
 
+官方镜像同时提供 **linux/amd64 与 linux/arm64** 双架构，拉取时自动匹配设备 CPU，x86 NAS / 迷你主机与 ARM 软路由均可直接使用。
+
 也可在 `docker-compose.yml` 中把 `image` 设为 `tmxkweb/ysp-live:latest` 后执行 `docker compose up -d`。官方镜像仓库：[hub.docker.com/r/tmxkweb/ysp-live](https://hub.docker.com/r/tmxkweb/ysp-live)；其他命名空间的同名镜像均为第三方打包，版本可能滞后。
 
 **方式二：一键安装脚本**（自动同步最新配置与镜像，官方镜像拉取失败时回退本地构建）
