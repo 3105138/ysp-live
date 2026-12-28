@@ -6,6 +6,9 @@ ROOT_DIR="/root/ysp-live"
 PROJECT_DIR="$ROOT_DIR/ysp-live-main"
 DATA_DIR="$PROJECT_DIR/data"
 PORT="8767"
+# Docker Hub 官方镜像：优先直接拉取，拉取失败时才回退本地构建
+IMAGE_REPO="tmxkweb/ysp-live"
+IMAGE_TAG="20261228a-TMXK"
 # 项目压缩包下载源：优先 GitHub 直连，失败/过慢时自动切换国内可访问的加速镜像
 REPO_ZIP="https://codeload.github.com/tmxk2020/ysp-live/zip/refs/heads/main"
 REPO_MIRRORS="
@@ -146,14 +149,20 @@ do_install() {
     mkdir -p "$PROJECT_DIR/data"
     cd "$PROJECT_DIR" || return 1
 
-    say "[2/4] 正在构建新版镜像，当前服务暂时保持运行..."
-    $COMPOSE build
-    result=$?
-    if [ "$result" -ne 0 ]; then
-        say "错误：镜像构建失败，当前运行中的容器未停止。"
-        rm -rf "$PROJECT_DIR"
-        [ -d "$OLD_PROJECT" ] && mv "$OLD_PROJECT" "$PROJECT_DIR"
-        return 1
+    say "[2/4] 正在获取新版镜像（优先 Docker Hub 官方镜像）..."
+    IMAGE_FULL="$IMAGE_REPO:$IMAGE_TAG"
+    if docker pull "$IMAGE_FULL" >/dev/null 2>&1; then
+        say "  已获取官方镜像：$IMAGE_FULL"
+    else
+        say "  官方镜像拉取失败，自动回退为本地构建..."
+        $COMPOSE build
+        result=$?
+        if [ "$result" -ne 0 ]; then
+            say "错误：镜像构建失败，当前运行中的容器未停止。"
+            rm -rf "$PROJECT_DIR"
+            [ -d "$OLD_PROJECT" ] && mv "$OLD_PROJECT" "$PROJECT_DIR"
+            return 1
+        fi
     fi
     say "[3/4] 正在使用新版本重启服务..."
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -208,11 +217,11 @@ do_rollback() {
     mv "$old_dir" "$PROJECT_DIR" || { [ -d "$CUR_BACKUP" ] && mv "$CUR_BACKUP" "$PROJECT_DIR"; return 1; }
     cd "$PROJECT_DIR" || return 1
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    if ! $COMPOSE up -d --build; then
+    if ! $COMPOSE up -d; then
         say "错误：旧版本启动失败，正在恢复回退前的版本..."
         rm -rf "$PROJECT_DIR"
         [ -d "$CUR_BACKUP" ] && mv "$CUR_BACKUP" "$PROJECT_DIR"
-        cd "$PROJECT_DIR" && $COMPOSE up -d --build
+        cd "$PROJECT_DIR" && $COMPOSE up -d
         return 1
     fi
     sleep 3
@@ -257,7 +266,9 @@ do_purge() {
     read answer
     [ "$answer" = "DELETE" ] || { say "已取消操作。"; return 0; }
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    docker image rm "ysp-live:20261227e-TMXK" >/dev/null 2>&1 || true
+    docker image rm "tmxkweb/ysp-live:$IMAGE_TAG" >/dev/null 2>&1 || true
+    docker image rm "tmxkweb/ysp-live:latest" >/dev/null 2>&1 || true
+    docker image rm "ysp-live:20261228a-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261224f-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261224e-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261223a-TMXK" >/dev/null 2>&1 || true
