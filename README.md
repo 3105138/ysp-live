@@ -3,6 +3,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/tmxk2020/ysp-live?style=for-the-badge&logo=github&label=STARS)](https://github.com/tmxk2020/ysp-live/stargazers)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://github.com/tmxk2020/ysp-live)
+[![Docker Hub](https://img.shields.io/badge/Docker%20Hub-tmxkweb%2Fysp--live-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://hub.docker.com/r/tmxkweb/ysp-live)
 [![Platform](https://img.shields.io/badge/platform-OpenWrt%20%7C%20Linux-orange?style=for-the-badge)](https://github.com/tmxk2020/ysp-live)
 [![Telegram](https://img.shields.io/badge/Telegram-TMXK%E3%81%AE%E5%88%86%E4%BA%AB-2AABEE?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/tmxktg)
 
@@ -17,6 +18,8 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 > 实机截图：订阅加载后共 **734 个频道**，顶部「超高清」分组可直接筛选 4K/8K 频道，画面左下角为画中画播放。
 
 一个订阅地址，央视、卫视、海外与超高清频道全部收录；把这台网关部署在路由器或 NAS 上，电视、手机、盒子打开即可看。
+
+> **没有软路由 / NAS，不想自己部署？** 也有免设备的云订阅方案：国内、海外华语、全集三套接口，M3U / T4 直接填进播放器即可，详见 [无设备看 IPTV（国内 / 海外 / 全部）](https://tmxk.pp.ua/d/174)。本项目仍完全开源、可自行部署，按自己的条件选择即可。
 
 ## 核心特性
 
@@ -37,6 +40,18 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 **如果您觉得项目对您有帮助，请给一个 Star 🌟，这是对我最大的鼓励！**
 
 ## 一键部署
+
+**方式一：直接拉取 Docker Hub 官方镜像（推荐，无需本地编译）**
+
+```sh
+docker run -d --name ysp-live --network host \
+  -v "$(pwd)/data:/app/data" -e TZ=Asia/Shanghai \
+  --restart unless-stopped tmxkweb/ysp-live:latest
+```
+
+也可在 `docker-compose.yml` 中把 `image` 设为 `tmxkweb/ysp-live:latest` 后执行 `docker compose up -d`。官方镜像仓库：[hub.docker.com/r/tmxkweb/ysp-live](https://hub.docker.com/r/tmxkweb/ysp-live)；其他命名空间的同名镜像均为第三方打包，版本可能滞后。
+
+**方式二：一键安装脚本**（自动同步最新配置与镜像，官方镜像拉取失败时回退本地构建）
 
 在终端（SSH）中运行以下命令，即可通过 Docker 一键安装或更新到 GitHub 最新版本。
 
@@ -113,11 +128,21 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 - [完整环境变量](docs/环境变量.md)
 - [常见问题（FAQ）](docs/FAQ.md)
 
+## 支持与赞助
+
+项目长期维护需要服务器与线路资源。如果 ysp-live 帮到了你：
+
+- ⭐ **点个 Star**：右上角 ⭐ 是最直接的鼓励，也帮助更多人发现这个项目；
+- ❤️ **支持维护**：[爱发电 · 支持项目持续维护](https://afdian.com/a/tmxk2026/plan)（GitHub 页面右上角 **Sponsor** 按钮也指向这里）；
+- 💬 **进群交流**：[Telegram 频道 TMXKの分享](https://t.me/tmxktg)；海外扩展 token 可向 [@DAHENGTMXK_BOT](https://t.me/DAHENGTMXK_BOT) 发送 `token` 获取，或参与 [B站抽奖](https://www.bilibili.com/toy/tmxktree/index.html)；
+- 📺 **无设备也能看**：没有设备部署的朋友，可用 [国内 / 海外 / 全部云订阅接口](https://tmxk.pp.ua/d/174)，支持项目维护后自动获取专属 Key。
+
 ## 更多内容请关注
 
 - **大亨分享**：[项目主页 / 社区](https://tmxk.pp.ua)
 - **Telegram 频道**：[TMXKの分享](https://t.me/tmxktg)
 - **项目源码**：[GitHub - tmxk2020/ysp-live](https://github.com/tmxk2020/ysp-live)
+- **官方镜像**：[Docker Hub - tmxkweb/ysp-live](https://hub.docker.com/r/tmxkweb/ysp-live)
 
 ## 免责声明
 
