@@ -91,6 +91,8 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 |---|---|---|
 | `YSP_HSJ_TOKEN` | 空 | 华视界海外扩展 token，留空则关闭 |
 | `YSP_JCE_PROXY_TS` | `1` | 卫视 JCE 时移流分片走网关中转（`0` 关闭） |
+| `YSP_TSLIVE_PROXY_TS` | `1` | 时移直播兜底分片走网关中转 + 截断续传（`0` 关闭） |
+| `YSP_LOG_FILE` | 数据目录 `logs/ysp-live.log` | 日志持久化路径，容器重建后仍保留（`0` 关闭） |
 | `YSP_PLAYLIST_SWR_AGE` | `12` | 播放列表缓存复用秒数，一般无需调整 |
 | `YSP_EPG_ENABLED` | `1` | 官方本地节目单开关（`0` 关闭） |
 | `YSP_MC_ENABLED` | `1` | 智能组播分组开关（`0` 关闭） |

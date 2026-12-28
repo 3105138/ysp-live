@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '镜像版本标签（例如 20261228a-TMXK）'
+        description: '镜像版本标签（例如 20261228b-TMXK）'
         required: true
-        default: '20261228a-TMXK'
+        default: '20261228b-TMXK'
 
 permissions:
   contents: read

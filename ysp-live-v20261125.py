@@ -55,7 +55,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261228a'
+__version__ = '20261228b'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -272,6 +272,54 @@ def md5_hex (value :str )->str :
 global_log_ring =collections .deque (maxlen =120 )
 _log_lock =threading .Lock ()
 _last_log_times ={}
+# 运行日志持久化：除 stdout（docker logs）外同时追加到数据卷内的日志文件，
+# 容器重建/升级镜像后仍可回溯历史日志。YSP_LOG_FILE=0 可关闭，YSP_LOG_MAX_MB / YSP_LOG_BACKUPS 控制轮转。
+_log_file_path =''
+_log_file_lock =threading .Lock ()
+_log_file_max_bytes =max (1 ,int (os .environ .get ('YSP_LOG_MAX_MB','10')or 10 ))*1024 *1024 
+_log_file_backups =max (1 ,min (10 ,int (os .environ .get ('YSP_LOG_BACKUPS','3')or 3 )))
+_log_ansi_re =re .compile (r'\x1b\[[0-9;]*m')
+def init_log_file (data_dir :str ):
+    """初始化持久化日志文件（默认 <data_dir>/logs/ysp-live.log，YSP_LOG_FILE 可覆盖或设为 0 关闭）。"""
+    global _log_file_path 
+    raw =os .environ .get ('YSP_LOG_FILE','').strip ()
+    if raw .lower ()in ('0','off','false','no'):
+        _log_file_path =''
+        return ''
+    path =raw or (os .path .join (data_dir ,'logs','ysp-live.log')if data_dir else '')
+    if not path :
+        _log_file_path =''
+        return ''
+    try :
+        parent =os .path .dirname (os .path .abspath (path ))
+        if parent :
+            os .makedirs (parent ,exist_ok =True )
+    except OSError :
+        _log_file_path =''
+        return ''
+    _log_file_path =path 
+    return path 
+def _rotate_log_file ():
+    try :
+        if _log_file_max_bytes <=0 or os .path .getsize (_log_file_path )<_log_file_max_bytes :
+            return 
+        for i in range (_log_file_backups ,0 ,-1 ):
+            src =_log_file_path if i ==1 else f'{_log_file_path }.{i -1 }'
+            dst =f'{_log_file_path }.{i }'
+            if os .path .exists (src ):
+                os .replace (src ,dst )
+    except OSError :
+        pass 
+def _append_log_file (line :str ):
+    if not _log_file_path :
+        return 
+    try :
+        with _log_file_lock :
+            _rotate_log_file ()
+            with open (_log_file_path ,'a',encoding ='utf-8')as f :
+                f .write (_log_ansi_re .sub ('',line )+'\n')
+    except OSError :
+        pass 
 def log (msg ,min_interval =0.0 ):
     now =time .time ()
     clean_msg =str (msg ).strip ()
@@ -288,6 +336,7 @@ def log (msg ,min_interval =0.0 ):
         line ='[%s] %s'%(time .strftime ('%H:%M:%S'),clean_msg )
         global_log_ring .append (line )
     print (line ,flush =True )
+    _append_log_file (line )
 def java_string_hashcode (value :str )->int :
     h =0 
     for ch in value :
@@ -3733,6 +3782,9 @@ TSLIVE_OFFSET_SEC =max (5 ,min (180 ,int (os .environ .get ('YSP_TSLIVE_OFFSET',
 TSLIVE_WINDOW_SEGS =max (4 ,min (30 ,int (os .environ .get ('YSP_TSLIVE_WINDOW','8')or 8 )))
 TSLIVE_KEEP_SEC =max (40 ,min (600 ,int (os .environ .get ('YSP_TSLIVE_KEEP','120')or 120 )))
 TSLIVE_BLOCK_SEC =1800.0 
+# 时移直播分片改走网关 /proxy.ts 中转：上游点播 CDN 截断时由网关按 Range 续传补齐并整片缓存，
+# 避免 VDN/BK 同时抖动时兜底线路也卡死。YSP_TSLIVE_PROXY_TS=0 可关闭回退直链。
+TSLIVE_PROXY_TS =os .environ .get ('YSP_TSLIVE_PROXY_TS','1').strip ().lower ()not in ('0','false','no','off')
 _tslive_block_until ={}
 _tslive_block_lock =threading .Lock ()
 
@@ -6128,6 +6180,9 @@ class Handler (BaseHTTPRequestHandler ):
                 log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
         if JCE_PROXY_TS and source == 'jce' and playlist and '#EXTM3U' in playlist:
             playlist = jce_proxy_playlist(playlist, origin)
+        if TSLIVE_PROXY_TS and source == 'tslive' and playlist and '#EXTM3U' in playlist:
+            # 时移直播分片同样经 /proxy.ts 中转：上游 CDN 截断自动 Range 续传补齐
+            playlist = jce_proxy_playlist(playlist, origin)
         headers['X-YSP-Source'] = source
         self._send(200, playlist, 'application/vnd.apple.mpegurl', head_only=head_only, extra_headers=headers)
 
@@ -7068,6 +7123,9 @@ def main ():
         log (f'[系统] 持久化存储目录: {data_dir } (读写权限正常)')
     except OSError as e :
         log (f'[系统] 警告: 持久化目录 {data_dir } 写入受限 ({e })，状态将保持内存模式')
+    _log_path =init_log_file (data_dir )
+    if _log_path :
+        log (f'[系统] 运行日志文件: {_log_path } (单文件上限 {_log_file_max_bytes //(1024 *1024 )}MB，保留 {_log_file_backups } 个历史轮转)')
     if _hsj and hasattr (_hsj ,'set_cache_dir'):
         try :
             _hsj .set_cache_dir (os .path .join (data_dir ,'hsj-cache'))
