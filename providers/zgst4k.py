@@ -60,6 +60,9 @@ import urllib.request
 
 GROUP = '超高清'
 
+# In direct mode, only publish HLS URLs that clients can fetch themselves.
+DIRECT_MEDIA = os.environ.get('YSP_DIRECT_MEDIA', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
 API_URL = 'https://api.chinaaudiovisual.cn/column/getColumnAllList'
 API_URL_ALT = 'https://api.chinaaudiovisual.cn/column/getColumnList'
 API_VISITOR_URL = 'https://api.chinaaudiovisual.cn/web/user/getVisitor'
@@ -414,6 +417,8 @@ def _rewrite_uri(raw, base_url, headers, proto, host):
     target = urllib.parse.urljoin(base_url, raw)
     if not target.startswith(('http://', 'https://')):
         return raw
+    if DIRECT_MEDIA:
+        return target
     kind = 'p' if _is_playlist_url(target) else 's'
     token = _register(target, headers, kind)
     if kind == 'p':
@@ -618,11 +623,28 @@ def restream_segment(slug, name):
 
 # ---------- 对外接口 ----------
 def channel_list():
-    return [dict(c) for c in CHANNELS]
+    if not DIRECT_MEDIA:
+        return [dict(c) for c in CHANNELS]
+    # Do not advertise RTMP-only channels: they require server-side ffmpeg restreaming.
+    available = []
+    for channel in CHANNELS:
+        try:
+            if _candidates(channel['slug']):
+                available.append(dict(channel))
+        except Exception:
+            continue
+    return available
 
 
 def is_channel(slug):
-    return slug in CHANNEL_BY_SLUG
+    if slug not in CHANNEL_BY_SLUG:
+        return False
+    if not DIRECT_MEDIA:
+        return True
+    try:
+        return bool(_candidates(slug))
+    except Exception:
+        return False
 
 
 ALT_CHANNEL_BY_SLUG = {route: info[0] for route, info in ALT_ROUTES.items()}
@@ -665,7 +687,7 @@ def _candidates(slug):
     if api_url:
         if api_url.startswith(('http://', 'https://')):
             http_cands.append((api_url, _headers_for(api_url, True), False, 'zgst4k'))
-        elif api_url.startswith('rtmp://'):
+        elif api_url.startswith('rtmp://') and not DIRECT_MEDIA:
             rtmp_cands.append((api_url, {}, True, 'zgst4k-rtmp'))
     # 3) 公开备用线路
     for alt in FZ_ALT.get(slug, []):
