@@ -26,8 +26,8 @@ services:
       - NODE_OPTIONS=--max-old-space-size=256
       # 华视界扩展线路（港澳台/海外/体育/电影等），填 token 后启用；留空则关闭
       - YSP_HSJ_TOKEN=${YSP_HSJ_TOKEN:-}
-      # 直连模式下海外源通过 302 跳转到源站；兼容模式可设 overseas/all 启用中转
-      - YSP_HSJ_RELAY=${YSP_HSJ_RELAY:-0}
+      # 华视界兼容中转策略；严格直连模式会强制走源站 302，兼容模式保留旧默认
+      - YSP_HSJ_RELAY=${YSP_HSJ_RELAY:-overseas}
       # 海外分组中转使用的 HTTP 代理（如 http://192.168.1.2:7890），留空直连
       - YSP_HSJ_PROXY=${YSP_HSJ_PROXY:-}
       # 组播分组：默认自动识别本机国内 IP 归属省份+运营商；如需手动指定填如 河北联通（留空自动识别）
