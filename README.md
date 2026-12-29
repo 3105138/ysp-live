@@ -99,7 +99,7 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 | `YSP_MC_ENABLED` | `1` | 智能组播分组开关（`0` 关闭） |
 | `YSP_MC_REGION` | 空 | 手动指定组播地区与运营商（如 `河北联通`） |
 
-严格直连模式默认开启：普通 HLS、JCE/BK/时移及支持直连的 4K 源会在播放列表中返回上游 CDN 地址；服务器不代理媒体分片，也不做后台 TS 预取。依赖服务器端解密/转封装或特殊请求头的线路可能不显示或无法直连（如网页版 DRM、歌华代理、RTMP-only 4K）。需要旧版中转行为时，将 `YSP_DIRECT_MEDIA=0` 后重建容器。
+严格直连模式默认开启：普通 HLS、JCE/BK/时移及支持直连的 4K 源会在播放列表中返回上游 CDN 地址；服务器不代理媒体分片，也不做后台 TS 预取。依赖服务器端解密/转封装的线路会从直连模式中排除（如网页版 DRM、歌华代理、RTMP-only 4K）；少数 CDN 还会校验 User-Agent/Referer 等请求头，播放器不支持相应请求头时可能返回 403。需要旧版中转行为时，将 `YSP_DIRECT_MEDIA=0` 后重建容器。
 
 完整变量说明见 [环境变量](docs/环境变量.md)。
 
