@@ -89,14 +89,17 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| `YSP_DIRECT_MEDIA` | `1` | 严格直连模式：服务器负责订阅、解析和选线，播放器直接从 CDN 获取视频；`0` 恢复旧版媒体中转 |
 | `YSP_HSJ_TOKEN` | 空 | 华视界海外扩展 token，留空则关闭 |
-| `YSP_JCE_PROXY_TS` | `1` | 卫视 JCE 时移流分片走网关中转（`0` 关闭） |
-| `YSP_TSLIVE_PROXY_TS` | `1` | 时移直播兜底分片走网关中转 + 截断续传（`0` 关闭） |
+| `YSP_JCE_PROXY_TS` | `1` | 仅兼容中转模式有效；严格直连模式会强制关闭 |
+| `YSP_TSLIVE_PROXY_TS` | `1` | 仅兼容中转模式有效；严格直连模式会强制关闭 |
 | `YSP_LOG_FILE` | 数据目录 `logs/ysp-live.log` | 日志持久化路径，容器重建后仍保留（`0` 关闭） |
 | `YSP_PLAYLIST_SWR_AGE` | `12` | 播放列表缓存复用秒数，一般无需调整 |
 | `YSP_EPG_ENABLED` | `1` | 官方本地节目单开关（`0` 关闭） |
 | `YSP_MC_ENABLED` | `1` | 智能组播分组开关（`0` 关闭） |
 | `YSP_MC_REGION` | 空 | 手动指定组播地区与运营商（如 `河北联通`） |
+
+严格直连模式默认开启：普通 HLS、JCE/BK/时移及支持直连的 4K 源会在播放列表中返回上游 CDN 地址；服务器不代理媒体分片，也不做后台 TS 预取。依赖服务器端解密/转封装的线路会从直连模式中排除（如网页版 DRM、歌华代理、RTMP-only 4K）；少数 CDN 还会校验 User-Agent/Referer 等请求头，播放器不支持相应请求头时可能返回 403。需要旧版中转行为时，将 `YSP_DIRECT_MEDIA=0` 后重建容器。
 
 完整变量说明见 [环境变量](docs/环境变量.md)。
 

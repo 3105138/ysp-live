@@ -34,6 +34,10 @@ import urllib .parse
 import urllib .request 
 import uuid 
 from collections import deque 
+
+# Strict media-direct mode: playlists/control stay on this server; media segments go to source CDN.
+# Set YSP_DIRECT_MEDIA=0 to restore the legacy gateway-relay behavior.
+DIRECT_MEDIA = os.environ.get('YSP_DIRECT_MEDIA', '1').strip().lower() not in ('0', 'false', 'no', 'off')
 urllib .request .install_opener (urllib .request .build_opener (urllib .request .ProxyHandler ({}))) 
 try :
     from providers import huashijie as _hsj 
@@ -1941,7 +1945,7 @@ class Resolver :
                     return (cached .body ,cached .content_type ,miss_probe )
                 raise err 
             self .clear_recoverable_error_count ()
-            body =self .proxy_playlist_ts_urls (text ,proxy_origin ,proxy_prefix )
+            body = text if DIRECT_MEDIA else self.proxy_playlist_ts_urls(text, proxy_origin, proxy_prefix)
             if float (self .args .playlist_cache_ttl )>0.0 :
                 now =now_f64 ()
                 cached =PlaylistCacheEntry (body =body ,content_type =content_type ,cached_at =now ,expires_at =now +float (self .args .playlist_cache_ttl ),final_url =entry .final_url ,android_id =entry .android_id ,proxy_origin =proxy_origin ,proxy_prefix =proxy_prefix or '')
@@ -2134,7 +2138,7 @@ def query_param (url :str ,name :str ):
     return None 
 # JCE 卫视时移流分片改走网关 /proxy.ts 中转：网关可实时补签/失败重试/RAM 缓存，
 # 规避播放器直连央视频 CDN 时旧签名分片 403 造成的卡顿。可用 YSP_JCE_PROXY_TS=0 关闭回退。
-JCE_PROXY_TS =os .environ .get ('YSP_JCE_PROXY_TS','1').lower ()not in ('0','false','no')
+JCE_PROXY_TS = (not DIRECT_MEDIA) and os.environ.get('YSP_JCE_PROXY_TS', '1').lower() not in ('0', 'false', 'no')
 def jce_proxy_playlist (text :str ,origin :str )->str :
     """把 JCE 时移流分片 URL 包成网关 /proxy.ts?= 中转地址（复用央视同一机制）。"""
     base =(origin or '').rstrip ('/')
@@ -2908,13 +2912,13 @@ BACKUP_MAX_STAY_SEC =12.0  # 备线驻留超过该时长且 JCE 冷却已过，�
 BACKUP_DOWN_MEMORY =1800.0  # 备线失败后保持熔断判定的时长（30 分钟），避免空闲后首次换台又去试探 403 死路
 # 卫视主线路白名单：默认仅河北卫视(hebws)优先走中国视听歌华，其余卫视保持 JCE 主线路（歌华仍为备线）。
 # 环境变量 YSP_WS_GEHUA_SLUGS 可覆盖：逗号分隔 slug（如 hebws,zjws），填 all 表示全部有歌华源的卫视。
-_WS_GEHUA_PRIMARY_RAW =os .environ .get ('YSP_WS_GEHUA_SLUGS','hebws').strip ().lower ()
+_WS_GEHUA_PRIMARY_RAW = '0' if DIRECT_MEDIA else os.environ.get('YSP_WS_GEHUA_SLUGS', 'hebws').strip().lower()
 WS_GEHUA_PRIMARY_ALL =_WS_GEHUA_PRIMARY_RAW in ('all','*')
 WS_GEHUA_PRIMARY_SLUGS ={s .strip ()for s in _WS_GEHUA_PRIMARY_RAW .split (',')if s .strip ()}
 # 卫视网页版主线路开关（央视频网页版 PC 取流 encrypt=2 加扰流，由伴生引擎 /web/ 解密中转）：
 # 默认 all = 所有有网页版源的卫视（32 路歌华卫视 + CETV-1 + 国学频道）优先走网页版主线路；
 # 歌华白名单（YSP_WS_GEHUA_SLUGS，默认 hebws）仍优先歌华。填 none/0 关闭，或逗号分隔 slug 白名单。
-_WS_WEB_PRIMARY_RAW =os .environ .get ('YSP_WS_WEB_PRIMARY','all').strip ().lower ()
+_WS_WEB_PRIMARY_RAW = '0' if DIRECT_MEDIA else os.environ.get('YSP_WS_WEB_PRIMARY', 'all').strip().lower()
 WS_WEB_PRIMARY_ALL =_WS_WEB_PRIMARY_RAW in ('all','*')
 WS_WEB_PRIMARY_SLUGS ={s .strip ()for s in _WS_WEB_PRIMARY_RAW .split (',')if s .strip ()}
 _backup_events :deque =deque ()
@@ -3077,8 +3081,8 @@ def _line_score (ch ,name ,now =None ):
 
 def _line_candidates (ch ):
     """该频道所有候选线路，按原始优先级顺序（默认主线路在前，其余按现有回退顺序）。"""
-    has_web =_has_web (ch )
-    has_gehua =_has_gehua (ch )
+    has_web = (not DIRECT_MEDIA) and _has_web(ch)
+    has_gehua = (not DIRECT_MEDIA) and _has_gehua(ch)
     has_ts =_tslive_has_channel (ch )
     if ch .slug in FORCE_BK :
         order =['bk']
@@ -3784,7 +3788,7 @@ TSLIVE_KEEP_SEC =max (40 ,min (600 ,int (os .environ .get ('YSP_TSLIVE_KEEP','12
 TSLIVE_BLOCK_SEC =1800.0 
 # 时移直播分片改走网关 /proxy.ts 中转：上游点播 CDN 截断时由网关按 Range 续传补齐并整片缓存，
 # 避免 VDN/BK 同时抖动时兜底线路也卡死。YSP_TSLIVE_PROXY_TS=0 可关闭回退直链。
-TSLIVE_PROXY_TS =os .environ .get ('YSP_TSLIVE_PROXY_TS','1').strip ().lower ()not in ('0','false','no','off')
+TSLIVE_PROXY_TS = (not DIRECT_MEDIA) and os.environ.get('YSP_TSLIVE_PROXY_TS', '1').strip().lower() not in ('0', 'false', 'no', 'off')
 _tslive_block_until ={}
 _tslive_block_lock =threading .Lock ()
 
@@ -4685,7 +4689,7 @@ def proxy_ts_resume_truncated (request_headers :dict ,body_buffer :bytearray ,ex
 # 分片后台预取：在 jce_refresh 拿到新分片 URL 时提前把分片拉进 RAM 缓存，
 # 让 CDN 对新 URL 的冷回源开销(~0.5s)由网关后台承担，播放器随后请求即 HIT。
 # YSP_TS_PREFETCH=0 可关闭回退。
-TS_PREFETCH_ENABLED =os .environ .get ('YSP_TS_PREFETCH','1').lower ()not in ('0','false','no')
+TS_PREFETCH_ENABLED = (not DIRECT_MEDIA) and os.environ.get('YSP_TS_PREFETCH', '1').lower() not in ('0', 'false', 'no')
 _prefetch_inflight :set [str ]=set ()
 _prefetch_lock =threading .Lock ()
 def prefetch_ts_segment (real_url :str )->None :
@@ -6178,9 +6182,9 @@ class Handler (BaseHTTPRequestHandler ):
                 upgraded = previous in ('jce', 'bk', 'engine') and ch.timeline.source == 'device'
             if upgraded:
                 log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
-        if JCE_PROXY_TS and source == 'jce' and playlist and '#EXTM3U' in playlist:
+        if not DIRECT_MEDIA and JCE_PROXY_TS and source == 'jce' and playlist and '#EXTM3U' in playlist:
             playlist = jce_proxy_playlist(playlist, origin)
-        if TSLIVE_PROXY_TS and source == 'tslive' and playlist and '#EXTM3U' in playlist:
+        if not DIRECT_MEDIA and TSLIVE_PROXY_TS and source == 'tslive' and playlist and '#EXTM3U' in playlist:
             # 时移直播分片同样经 /proxy.ts 中转：上游 CDN 截断自动 Range 续传补齐
             playlist = jce_proxy_playlist(playlist, origin)
         headers['X-YSP-Source'] = source
@@ -6188,7 +6192,10 @@ class Handler (BaseHTTPRequestHandler ):
 
     def do_GET (self ,head_only =False ):
         parts =urllib .parse .urlsplit (self .path )
-        path =parts .path 
+        path =parts.path
+        if DIRECT_MEDIA and (path in ('/proxy.ts', '/proxy', '/engine_proxy') or path.startswith(('/zgst4k_s/', '/zgst4k_r/', '/zgst4k_p/', '/gehua_s/', '/web_s/', '/hsj_s/', '/hsj_l/'))):
+            self._send(410, '媒体中转已在直连模式关闭，请让播放器直接访问直播源\n', head_only=head_only)
+            return
         catchup_times =parse_catchup_query (parts .query )
         if path in ('/','/index.html'):
             host =self .headers .get ('Host',f'localhost:{server_port }')
@@ -6268,6 +6275,7 @@ class Handler (BaseHTTPRequestHandler ):
             health_data ={
             "ok":True ,
             "version":__version__ ,
+            "media_delivery":"direct" if DIRECT_MEDIA else "gateway-relay",
             "jce":{
             "protocol":"ios-50001",
             "cached_live_windows":jce_cached_cnt ,
@@ -6386,6 +6394,7 @@ class Handler (BaseHTTPRequestHandler ):
             now =time .time ()
             info .append ("====================================================")
             info .append (f"ysp-live {__version__} 诊断报告 (运行时间: {int (now -server_start_time )}s)")
+            info.append(f"媒体传输模式: {'直连（服务器不转发媒体分片）' if DIRECT_MEDIA else '兼容中转'}")
             info .append ("📢 TMXK 首发与更新")
             info .append ("社区：大亨分享 (https://tmxk.pp.ua)")
             info .append (f"频道：TMXKの分享 ({AUTHOR_CHANNEL})")
@@ -6756,7 +6765,7 @@ class Handler (BaseHTTPRequestHandler ):
             host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
             raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
             proto =raw_proto if raw_proto in ('http','https')else 'http'
-            if _hsj .should_relay (hsj_slug ):
+            if not DIRECT_MEDIA and _hsj.should_relay(hsj_slug):
                 try :
                     relayed =_hsj .relay_playlist (hsj_slug ,proto ,host )
                 except Exception :
@@ -6873,8 +6882,8 @@ class Handler (BaseHTTPRequestHandler ):
                 if _pl and '#EXTM3U' in _pl :
                     # BK 回看分片经网关中转：由 /proxy.ts 做上游截断检测与 Range 自动续传，
                     # 解决播放器“一段一段跳跃式播放”。YSP_PROXY_TS_RESUME=0 可关闭续传。
-                    if _pl_from_bk :
-                        _pl =catchup_proxy_playlist (_pl ,f"{ch .req_proto }://{ch .req_host }")
+                    if _pl_from_bk and not DIRECT_MEDIA:
+                        _pl = catchup_proxy_playlist(_pl, f"{ch.req_proto}://{ch.req_host}")
                     self ._send (200 ,_pl ,'application/vnd.apple.mpegurl',head_only =head_only ,
                                  extra_headers ={'X-YSP-Source':'bk-catchup'if _pl_from_bk else 'jce-catchup'})
                     return 
@@ -6887,7 +6896,7 @@ class Handler (BaseHTTPRequestHandler ):
                 return 
             # cctv6 的伴生引擎线路走移动 CDN（YiDong, encrypt=0）是干净的直播流，
             # 比 JCE 时移更实时、也不占用 JCE 的 IP 限流配额，优先使用；引擎不可用时再走 JCE。
-            if canonical == 'cctv6':
+            if canonical == 'cctv6' and not DIRECT_MEDIA:
                 host =self .headers .get ('Host',f'localhost:{server_port }')
                 upstream_pl =fetch_upstream_engine_playlist (canonical ,host ,proto )
                 if upstream_pl and '#EXTM3U'in upstream_pl :
@@ -6962,7 +6971,7 @@ class Handler (BaseHTTPRequestHandler ):
                     trigger_background_refresh (ch )
                 self.send_live_playlist(ch, cached_source, cached_pl, head_only, cached=True)
                 return 
-            if _jce_15006_active () and canonical in active_backend_channels :
+            if _jce_15006_active() and canonical in active_backend_channels and not DIRECT_MEDIA:
                 # 15006 保护期内高码率频道直出设备协议暂未就绪时，直接走伴生引擎兜底，不进入 JCE/BK 空转
                 upstream_pl =fetch_upstream_engine_playlist (canonical ,self .headers .get ('Host',f'localhost:{server_port }'),proto )
                 if upstream_pl and '#EXTM3U'in upstream_pl :
@@ -6981,11 +6990,12 @@ class Handler (BaseHTTPRequestHandler ):
                 return 
             if _is_socket_closed (self .connection ):
                 return
-            upstream_pl =fetch_upstream_engine_playlist (canonical ,self .headers .get ('Host',f'localhost:{server_port }'),proto )
-            if upstream_pl and '#EXTM3U'in upstream_pl :
-                self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
-                return 
-            self ._send (503 ,'频道 %s 暂无数据 (%s), 请稍后重试\n'%(ch .name ,ch .last_error or '拉取中'),head_only =head_only )
+            if not DIRECT_MEDIA:
+                upstream_pl = fetch_upstream_engine_playlist(canonical, self.headers.get('Host', f'localhost:{server_port}'), proto)
+                if upstream_pl and '#EXTM3U' in upstream_pl:
+                    self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
+                    return
+            self._send(503, '频道 %s 暂无可直连线路 (%s)，请稍后重试\n' % (ch.name, ch.last_error or '拉取中'), head_only=head_only)
             return 
         self ._send (404 ,'not found\n',head_only =head_only )
 def init_resolver ():

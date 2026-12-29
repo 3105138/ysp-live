@@ -18,13 +18,15 @@ services:
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1
       - YSP_DATA_DIR=/app/data
+      # 严格直连：服务器只提供订阅/解析/选线，媒体分片由播放器直连源站
+      - YSP_DIRECT_MEDIA=${YSP_DIRECT_MEDIA:-1}
       # 伴生引擎（ysp-engine.js）随主程序自动启动，用于央视/卫视快速解析
       # 注意：NODE_OPTIONS 只能放 node 自身参数，--optimize-for-size 是 V8 参数，
       # 放进 NODE_OPTIONS 会让 node 直接报错退出，导致引擎启动失败
       - NODE_OPTIONS=--max-old-space-size=256
       # 华视界扩展线路（港澳台/海外/体育/电影等），填 token 后启用；留空则关闭
       - YSP_HSJ_TOKEN=${YSP_HSJ_TOKEN:-}
-      # 海外分组经网关中转（国内直连 302）；off/0 关闭，all/1 全部中转
+      # 华视界兼容中转策略；严格直连模式会强制走源站 302，兼容模式保留旧默认
       - YSP_HSJ_RELAY=${YSP_HSJ_RELAY:-overseas}
       # 海外分组中转使用的 HTTP 代理（如 http://192.168.1.2:7890），留空直连
       - YSP_HSJ_PROXY=${YSP_HSJ_PROXY:-}
