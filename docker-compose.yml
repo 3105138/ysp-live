@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: tmxkweb/ysp-live:20261230d-SHARED-EXTHTTP
+    image: tmxkweb/ysp-live:20261230e-SAT-EXTHTTP
     build:
       context: .
       dockerfile: Dockerfile
