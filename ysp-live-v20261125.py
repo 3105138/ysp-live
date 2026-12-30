@@ -6337,9 +6337,15 @@ class Handler (BaseHTTPRequestHandler ):
             if DIRECT_MEDIA and resolver is not None:
                 try:
                     with resolver.state_lock:
+                        active_session = resolver.state.sessions.get(0)
+                        active_generation = active_session.generation if active_session is not None else -1
                         seed_entry = next((
                             entry for entry in resolver.state.cache.values()
-                            if entry.fresh(now_f64()) and not entry_missing_signed_playback_headers(entry)
+                            if (
+                                entry.fresh(now_f64())
+                                and entry.session_generation == active_generation
+                                and not entry_missing_signed_playback_headers(entry)
+                            )
                         ), None)
                     if seed_entry is None:
                         seed_entry = resolver.ensure_channel('cctv1')
@@ -6365,14 +6371,17 @@ class Handler (BaseHTTPRequestHandler ):
                 # Existing FongMi parses EXTHTTP into each Channel before playback.
                 # Prefer a channel's own fresh headers; if it has not been played yet,
                 # reuse the same-session VDN challenge prepared above.
-                if DIRECT_MEDIA and slug in BACKEND_CHANNELS:
+                if DIRECT_MEDIA and resolver is not None and slug in BACKEND_CHANNELS:
                     try:
                         direct_headers = {}
                         with resolver.state_lock:
-                            entry = resolver.state.cache.get(slug) if resolver is not None else None
+                            active_session = resolver.state.sessions.get(0)
+                            active_generation = active_session.generation if active_session is not None else -1
+                            entry = resolver.state.cache.get(slug)
                             if (
                                 entry is not None
                                 and entry.fresh(now_f64())
+                                and entry.session_generation == active_generation
                                 and not entry_missing_signed_playback_headers(entry)
                             ):
                                 direct_headers = cctv_playback_headers_for_entry(entry)
