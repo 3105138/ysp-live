@@ -5694,7 +5694,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
             except Exception as bk_error:
                 first_error = bk_error
                 try:
-                    if _has_gehua(ch):
+                    if _has_gehua(ch) and not DIRECT_MEDIA:
                         ch.mode = 'gehua'
                         backup_ok = gehua_refresh(ch)
                         if backup_ok:
@@ -5779,7 +5779,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
         log(f'[{ch.slug}] 时移直播刷新失败 ({ch.ts_fail_count}): {ch.last_error}', min_interval=15.0)
         if ch.ts_fail_count >= 2:
             # 时移窗口连续失败：按 网页版 → 歌华 → BK 尝试切到其他备用线路
-            if _has_web(ch):
+            if _has_web(ch) and not DIRECT_MEDIA:
                 try:
                     ch.mode = 'web'
                     if web_refresh(ch):
@@ -5794,7 +5794,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
                 except Exception:
                     pass
                 ch.mode = 'tslive'
-            if _has_gehua(ch):
+            if _has_gehua(ch) and not DIRECT_MEDIA:
                 try:
                     ch.mode = 'gehua'
                     ok_gh = gehua_refresh(ch)
