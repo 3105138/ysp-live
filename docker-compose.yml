@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: tmxkweb/ysp-live:20261230e-SAT-EXTHTTP
+    image: tmxkweb/ysp-live:20261230f-DIRECT-FAILOVER
     build:
       context: .
       dockerfile: Dockerfile
