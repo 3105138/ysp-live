@@ -59,7 +59,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261228b'
+__version__ = '20261230a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -6276,6 +6276,7 @@ class Handler (BaseHTTPRequestHandler ):
             "ok":True ,
             "version":__version__ ,
             "media_delivery":"direct" if DIRECT_MEDIA else "gateway-relay",
+            "direct_header_transport":"EXTHTTP" if DIRECT_MEDIA else "not-required",
             "jce":{
             "protocol":"ios-50001",
             "cached_live_windows":jce_cached_cnt ,
@@ -6343,6 +6344,30 @@ class Handler (BaseHTTPRequestHandler ):
                 if slug in TIMESHIFT_SUPPORTED :
                     attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
                 lines .append (f'#EXTINF:-1{attrs },{name }')
+                # FongMi-style players can forward #EXTHTTP headers to every HLS request,
+                # including TS segments. In direct mode, attach the fresh per-channel
+                # CCTV VDN signature to the subscription item; never proxy the media.
+                if DIRECT_MEDIA and resolver is not None and slug in BACKEND_CHANNELS:
+                    try:
+                        with resolver.state_lock:
+                            entry = resolver.state.cache.get(slug)
+                            direct_headers = (
+                                cctv_playback_headers_for_entry(entry)
+                                if entry is not None and entry.fresh(now_f64())
+                                else {}
+                            )
+                        if direct_headers.get('APPSIGN') and direct_headers.get('APPRANDOMSTR'):
+                            direct_headers = {
+                                key: header_value_clean(str(value))
+                                for key, value in direct_headers.items()
+                                if key in ('UID', 'APPID', 'APPSIGN', 'APPRANDOMSTR', 'Referer', 'User-Agent') and value
+                            }
+                            lines.append('#EXTHTTP:' + json.dumps(
+                                direct_headers, ensure_ascii=False, separators=(',', ':')
+                            ))
+                    except Exception:
+                        # Keep the subscription usable for non-authenticated/direct sources.
+                        pass
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
             if not only_4k and (not target_group or target_group in '超高清'):
                 lines .extend (zgst4k_m3u_lines (proto ,host ))
