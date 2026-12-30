@@ -20,6 +20,10 @@ services:
       - YSP_DATA_DIR=/app/data
       # 严格直连：服务器只提供订阅/解析/选线，媒体分片由播放器直连源站
       - YSP_DIRECT_MEDIA=${YSP_DIRECT_MEDIA:-1}
+      # 活跃频道上游/鉴权看门狗：仅监督播放列表刷新，不请求 TS 分片
+      - YSP_AUTH_WATCHDOG=${YSP_AUTH_WATCHDOG:-1}
+      - YSP_AUTH_WATCHDOG_INTERVAL=${YSP_AUTH_WATCHDOG_INTERVAL:-5}
+      - YSP_AUTH_WATCHDOG_ACTIVE_WINDOW=${YSP_AUTH_WATCHDOG_ACTIVE_WINDOW:-35}
       # 伴生引擎（ysp-engine.js）随主程序自动启动，用于央视/卫视快速解析
       # 注意：NODE_OPTIONS 只能放 node 自身参数，--optimize-for-size 是 V8 参数，
       # 放进 NODE_OPTIONS 会让 node 直接报错退出，导致引擎启动失败
