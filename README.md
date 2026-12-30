@@ -11,6 +11,8 @@
 
 ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3U 订阅、线路调度、按需拉流和运行诊断等能力，适用于 OpenWrt 及常见 Linux 设备。
 
+默认启用**严格媒体直连模式**：服务器负责订阅、解析、刷新播放地址和线路调度；播放器拿到上游 CDN 的媒体地址后，直接向 CDN 请求 M3U8 子列表及 TS 分片。正常视频码流不经过本服务器，避免把服务器出口带宽当作视频分发带宽。
+
 ## 效果预览
 
 ![ysp-live 在 APTv 中的实际播放效果：734 个频道、超高清分组与画中画播放](docs/preview-aptv.png)
@@ -28,7 +30,7 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 - **超高清与组播分组**：内置「超高清」分组（央视 3 路 + 卫视 15 路 4K）与「智能组播」分组（自动识别本地运营商的最佳直连线路），详见 [频道与分组说明](docs/频道与分组.md)。
 - **7 天回看与节目单**：订阅自带回看标签与 EPG 地址，并内置本地官方节目单 `/epg.xml` 兜底。
 - **按需拉流与并发控制**：根据播放需求获取直播流，对高码率线路做并发管理，更合理利用上游资源。
-- **TS 缓存**：提供直播数据缓存能力，辅助改善播放连续性。
+- **严格媒体直连（默认）**：服务器只处理订阅、解析、播放地址刷新和线路调度；播放器直接从上游 CDN 获取媒体分片。兼容中转模式才启用服务器 TS 缓存。
 - **统一 M3U 订阅**：一个地址获取全频道列表，兼容常见直播播放器。
 - **运行状态与诊断**：提供健康检查、频道状态及运行诊断信息，方便排查问题。
 - **Docker 部署**：支持 Docker 及 host 网络模式，可部署于 OpenWrt 和常见 Linux 设备。
@@ -41,35 +43,33 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 
 ## 一键部署
 
-**方式一：直接拉取 Docker Hub 官方镜像（推荐，无需本地编译）**
+**方式一：从本仓库构建严格直连版（推荐）**
 
 ```sh
-docker run -d --name ysp-live --network host \
-  -v "$(pwd)/data:/app/data" -e TZ=Asia/Shanghai \
-  --restart unless-stopped tmxkweb/ysp-live:latest
+git clone https://github.com/3105138/ysp-live.git
+cd ysp-live
+docker compose up -d --build
 ```
 
-官方镜像同时提供 **linux/amd64 与 linux/arm64** 双架构，拉取时自动匹配设备 CPU，x86 NAS / 迷你主机与 ARM 软路由均可直接使用。
+该方式直接使用本仓库代码本地构建，默认 `YSP_DIRECT_MEDIA=1`。不要用上游仓库的旧 Docker 镜像替代本地构建，否则可能重新启用媒体中转。
 
-也可在 `docker-compose.yml` 中把 `image` 设为 `tmxkweb/ysp-live:latest` 后执行 `docker compose up -d`。官方镜像仓库：[hub.docker.com/r/tmxkweb/ysp-live](https://hub.docker.com/r/tmxkweb/ysp-live)；其他命名空间的同名镜像均为第三方打包，版本可能滞后。
+**方式二：一键安装脚本**
 
-**方式二：一键安装脚本**（自动同步最新配置与镜像，官方镜像拉取失败时回退本地构建）
+安装脚本已指向本仓库，并使用专属构建标签；该标签未发布到 Docker Hub 时会自动回退为本地构建，确保构建的是本仓库的直连代码。
 
-在终端（SSH）中运行以下命令，即可通过 Docker 一键安装或更新到 GitHub 最新版本。
-
-国内网络推荐（jsDelivr CDN，通常比 GitHub 直连更快）：
+国内网络推荐（jsDelivr CDN）：
 
 ```sh
-sh -c "$(wget -O- https://cdn.jsdelivr.net/gh/tmxk2020/ysp-live@main/install.sh)"
+sh -c "$(wget -O- https://cdn.jsdelivr.net/gh/3105138/ysp-live@main/install.sh)"
 ```
 
 GitHub 直连：
 
 ```sh
-sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/install.sh)"
+sh -c "$(wget -O- https://raw.githubusercontent.com/3105138/ysp-live/main/install.sh)"
 ```
 
-> 安装脚本已针对国内网络做下载加速与自动切换；若脚本拉取失败，可改用上面的另一条命令，或手动 `git clone` 后执行 `docker compose up -d --build`。
+> 安装后可访问 `/health`，确认 `media_delivery` 为 `direct`；访问 `/diag`，确认显示“直连（服务器不转发媒体分片）”。
 
 ## 访问入口
 
@@ -115,7 +115,7 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 <details>
 <summary>为什么有的频道换台要等几秒？</summary>
 
-海外频道打开时会逐条验证备用线路，首次启播通常多等 1~3 秒；主线路失效时网关最多筛选约 12 秒后切到可用线路，期间请耐心等待、不要频繁换台。被确认无信号的频道会临时隐藏 30 分钟。国内央视/卫视一般秒开，卫视分片已走网关中转以保证稳定性。
+海外频道打开时会逐条验证备用线路，首次启播通常多等 1~3 秒；主线路失效时网关最多筛选约 12 秒后切到可用线路，期间请耐心等待、不要频繁换台。被确认无信号的频道会临时隐藏 30 分钟。严格直连模式下，国内央视、JCE/BK/时移及支持直连的 4K 线路由播放器直接请求上游 CDN；需要网关解密、转封装或分片代理的线路会被排除。若播放器无法携带源站要求的请求头，个别 CDN 线路可能返回 403。
 
 </details>
 
@@ -148,9 +148,9 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 
 - **大亨分享**：[项目主页 / 社区](https://tmxk.pp.ua)
 - **Telegram 频道**：[TMXKの分享](https://t.me/tmxktg)
-- **项目源码**：[GitHub - tmxk2020/ysp-live](https://github.com/tmxk2020/ysp-live)
+- **本直连分支源码**：[GitHub - 3105138/ysp-live](https://github.com/3105138/ysp-live)；上游项目：[tmxk2020/ysp-live](https://github.com/tmxk2020/ysp-live)
 - **官方镜像**：[Docker Hub - tmxkweb/ysp-live](https://hub.docker.com/r/tmxkweb/ysp-live)
 
 ## 免责声明
 
-本项目仅供技术学习、个人研究及合法合规的技术交流使用。项目提供的是直播网关与播放管理功能，**不生产、不长久存储、不分发第三方直播内容**，也不保证任何第三方直播内容的合法性、准确性、持续可用性或完整性。本项目不在服务器端保存节目内容、不自建内容库、不提供点播分发；运行中仅对直播分片作短暂的内存缓存以维持播放连续性，缓存随服务重启即失效，不构成对内容的存储或再分发。用户应自行确认所使用的直播信号及内容来源具有合法授权，并遵守所在地法律法规及相关平台服务条款。因用户自行配置、传播、使用本项目或第三方内容而产生的任何责任与风险，由用户自行承担。项目按现状提供，作者不对服务中断、线路变化、播放效果或数据损失作出保证。
+本项目仅供技术学习、个人研究及合法合规的技术交流使用。项目提供的是直播网关与播放管理功能，**不生产、不长久存储、不分发第三方直播内容**，也不保证任何第三方直播内容的合法性、准确性、持续可用性或完整性。本项目不在服务器端保存节目内容、不自建内容库、不提供点播分发；默认严格直连模式不在服务器中转或缓存直播媒体分片；仅在用户主动启用兼容中转模式时，才对媒体分片作短暂的内存缓存，缓存随服务重启即失效，不构成对内容的长期存储或再分发。用户应自行确认所使用的直播信号及内容来源具有合法授权，并遵守所在地法律法规及相关平台服务条款。因用户自行配置、传播、使用本项目或第三方内容而产生的任何责任与风险，由用户自行承担。项目按现状提供，作者不对服务中断、线路变化、播放效果或数据损失作出保证。
