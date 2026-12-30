@@ -59,7 +59,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261230f'
+__version__ = '20261230g'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -4063,7 +4063,23 @@ LOGO_BASE =os .environ .get ('YSP_LOGO_BASE','').strip ().rstrip ('/')
 LOGOS_DIR =os .path .join (os .path .dirname (os .path .abspath (__file__ )),'logos')
 UA ='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
 REFRESH_INTERVAL =5 
-IDLE_TIMEOUT =120 
+IDLE_TIMEOUT =120
+# Active-channel watchdog: restart a refresh worker only after a recent player playlist request.
+# It never probes TS segments and never refreshes idle channels indiscriminately.
+AUTH_WATCHDOG_ENABLED = os.environ.get('YSP_AUTH_WATCHDOG', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+try:
+    AUTH_WATCHDOG_INTERVAL_SEC = min(30.0, max(2.0, float(os.environ.get('YSP_AUTH_WATCHDOG_INTERVAL', '5'))))
+except (TypeError, ValueError):
+    AUTH_WATCHDOG_INTERVAL_SEC = 5.0
+try:
+    AUTH_WATCHDOG_ACTIVE_WINDOW_SEC = min(180.0, max(10.0, float(os.environ.get('YSP_AUTH_WATCHDOG_ACTIVE_WINDOW', '35'))))
+except (TypeError, ValueError):
+    AUTH_WATCHDOG_ACTIVE_WINDOW_SEC = 35.0
+try:
+    AUTH_WATCHDOG_RESTART_COOLDOWN_SEC = min(120.0, max(5.0, float(os.environ.get('YSP_AUTH_WATCHDOG_RESTART_COOLDOWN', '15'))))
+except (TypeError, ValueError):
+    AUTH_WATCHDOG_RESTART_COOLDOWN_SEC = 15.0
+AUTH_WATCHDOG_EXPIRY_GUARD_SEC = 6.0
 # 空闲重播秒开：停看超过 IDLE_TIMEOUT 但未超过该时长时，保留旧分片缓冲先起播，
 # 后台异步拉新时移窗口平滑追加，避免前台同步等 JCE 重新签名导致首屏卡 1~2 秒。
 # 设 0 可关闭（恢复为空闲后全量重拉）。
@@ -4929,6 +4945,21 @@ class Channel :
         self .last_built_time =0.0 
         self.last_built_source = self.mode
         self.timeline = LiveTimeline()
+        # Runtime-only upstream/auth diagnostics. Never store or expose signed URLs or tokens.
+        self.upstream_last_check_at = 0.0
+        self.upstream_last_ok_at = 0.0
+        self.upstream_last_error_at = 0.0
+        self.upstream_last_error = ''
+        self.upstream_check_count = 0
+        self.upstream_failure_count = 0
+        self.upstream_last_duration_ms = 0.0
+        self.auth_last_refresh_at = 0.0
+        self.auth_refresh_count = 0
+        self.auth_refresh_kind = ''
+        self.watchdog_recovering = False
+        self.watchdog_last_restart_at = 0.0
+        self.watchdog_restart_count = 0
+        self.watchdog_last_error = ''
 
     def register_client (self ,sock )->None :
         if sock is None :
@@ -5642,7 +5673,7 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     if _tslive_fallback (ch ):
         return True
     return False 
-def refresh_once (ch ,is_foreground :bool =False ):
+def _refresh_once_impl (ch ,is_foreground :bool =False ):
     # Strict direct mode must never publish segments served by local gateway endpoints.
     # Gehua/Web fallback playlists are generated with local proxy URLs, whose routes return 410 in this mode.
     if DIRECT_MEDIA and ch.mode in ('gehua', 'web'):
@@ -5893,6 +5924,331 @@ def refresh_once (ch ,is_foreground :bool =False ):
         ch.last_error = ''
         ch.last_ok = time.time()
     return bool(ok)
+
+def refresh_once(ch, is_foreground: bool = False):
+    """Run one playlist/control-plane refresh and record health without fetching media segments."""
+    started = time.monotonic()
+    with ch.lock:
+        old_jce_expire = float(getattr(ch, 'jce_url_hard_expire', 0.0) or 0.0)
+        old_bk_urls_time = float(getattr(ch, 'bk_urls_time', 0.0) or 0.0)
+    try:
+        ok = bool(_refresh_once_impl(ch, is_foreground=is_foreground))
+        error_text = '' if ok else (str(getattr(ch, 'last_error', '') or 'upstream refresh returned false')[:160])
+    except Exception as exc:
+        error_text = ('%s: %s' % (type(exc).__name__, exc))[:160]
+        with ch.lock:
+            ch.upstream_last_check_at = time.time()
+            ch.upstream_check_count += 1
+            ch.upstream_failure_count += 1
+            ch.upstream_last_error_at = ch.upstream_last_check_at
+            ch.upstream_last_error = error_text
+            ch.upstream_last_duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+        raise
+    now = time.time()
+    with ch.lock:
+        ch.upstream_last_check_at = now
+        ch.upstream_check_count += 1
+        ch.upstream_last_duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if ok:
+            ch.upstream_last_ok_at = now
+            ch.upstream_last_error = ''
+            # Count an auth renewal only when the upstream-issued URL cache actually changed.
+            new_jce_expire = float(getattr(ch, 'jce_url_hard_expire', 0.0) or 0.0)
+            new_bk_urls_time = float(getattr(ch, 'bk_urls_time', 0.0) or 0.0)
+            if new_jce_expire > old_jce_expire + 0.5:
+                ch.auth_last_refresh_at = now
+                ch.auth_refresh_count += 1
+                ch.auth_refresh_kind = 'jce_signed_playlist'
+            elif new_bk_urls_time > old_bk_urls_time + 0.5:
+                ch.auth_last_refresh_at = now
+                ch.auth_refresh_count += 1
+                ch.auth_refresh_kind = 'bk_playurl_list'
+        else:
+            ch.upstream_failure_count += 1
+            ch.upstream_last_error_at = now
+            ch.upstream_last_error = error_text
+    return ok
+
+
+_AUTH_WATCHDOG_RUNTIME = {
+    'started_at': 0.0,
+    'last_scan_at': 0.0,
+    'scan_count': 0,
+    'restarted_workers': 0,
+    'last_recovery_at': 0.0,
+    'last_error': '',
+}
+_AUTH_WATCHDOG_RUNTIME_LOCK = threading.Lock()
+
+
+def _auth_watchdog_recover(ch):
+    try:
+        # ensure_channel() serializes startup against normal player requests and reuses cached data.
+        ensure_channel(ch)
+        now = time.time()
+        with ch.lock:
+            ch.watchdog_last_restart_at = now
+            ch.watchdog_restart_count += 1
+            ch.watchdog_last_error = ''
+        with _AUTH_WATCHDOG_RUNTIME_LOCK:
+            _AUTH_WATCHDOG_RUNTIME['restarted_workers'] += 1
+            _AUTH_WATCHDOG_RUNTIME['last_recovery_at'] = now
+            _AUTH_WATCHDOG_RUNTIME['last_error'] = ''
+        log(f'[{ch.slug}] 鉴权看门狗：检测到活跃频道刷新线程退出，已重新拉起', min_interval=10.0)
+    except Exception as exc:
+        error_text = ('%s: %s' % (type(exc).__name__, exc))[:160]
+        with ch.lock:
+            ch.watchdog_last_error = error_text
+            ch.watchdog_last_restart_at = time.time()
+        with _AUTH_WATCHDOG_RUNTIME_LOCK:
+            _AUTH_WATCHDOG_RUNTIME['last_error'] = f'{ch.slug}: {error_text}'
+        log(f'[{ch.slug}] 鉴权看门狗恢复失败: {error_text}', min_interval=10.0)
+    finally:
+        with ch.lock:
+            ch.watchdog_recovering = False
+
+
+def auth_watchdog_loop():
+    """Supervise only channels with recent player playlist traffic; never poll TS/media URLs."""
+    with _AUTH_WATCHDOG_RUNTIME_LOCK:
+        _AUTH_WATCHDOG_RUNTIME['started_at'] = time.time()
+    log(
+        f'鉴权看门狗已启动：扫描间隔 {AUTH_WATCHDOG_INTERVAL_SEC:g}s，'
+        f'活跃窗口 {AUTH_WATCHDOG_ACTIVE_WINDOW_SEC:g}s（只检查播放列表/刷新线程，不请求 TS）'
+    )
+    while True:
+        now = time.time()
+        restart_list = []
+        for ch in list(CHANNEL_MAP.values()):
+            with ch.lock:
+                last_access = float(getattr(ch, 'last_access', 0.0) or 0.0)
+                active = last_access > 0.0 and (now - last_access) <= AUTH_WATCHDOG_ACTIVE_WINDOW_SEC
+                worker = getattr(ch, 'thread', None)
+                worker_dead = worker is None or not worker.is_alive()
+                cooldown_ok = (now - float(getattr(ch, 'watchdog_last_restart_at', 0.0) or 0.0)) >= AUTH_WATCHDOG_RESTART_COOLDOWN_SEC
+                if (active and worker_dead and not ch._starting
+                        and not ch.watchdog_recovering and cooldown_ok):
+                    ch.watchdog_recovering = True
+                    restart_list.append(ch)
+        with _AUTH_WATCHDOG_RUNTIME_LOCK:
+            _AUTH_WATCHDOG_RUNTIME['last_scan_at'] = now
+            _AUTH_WATCHDOG_RUNTIME['scan_count'] += 1
+        for ch in restart_list:
+            threading.Thread(
+                target=_auth_watchdog_recover,
+                args=(ch,),
+                daemon=True,
+                name=f'auth-watchdog-{ch.slug}',
+            ).start()
+        time.sleep(AUTH_WATCHDOG_INTERVAL_SEC)
+
+
+def _parse_signed_url_expiry(url, now=None):
+    """Best-effort expiry parser; returns Unix seconds only for explicit expiry-style query fields."""
+    if not url:
+        return None
+    now = time.time() if now is None else float(now)
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=False)
+    except Exception:
+        return None
+    expiry_keys = {'exp', 'expires', 'expire', 'deadline', 'endtime', 'end_time', 'auth_key'}
+    for key, values in query.items():
+        if key.lower() not in expiry_keys:
+            continue
+        for value in values:
+            match = re.search(r'(?<!\d)(1\d{9}|[2-9]\d{9}|1\d{12})(?!\d)', str(value))
+            if not match:
+                continue
+            try:
+                stamp = float(match.group(1))
+                if stamp >= 1e12:
+                    stamp /= 1000.0
+                if now - 3600.0 <= stamp <= now + 366.0 * 86400.0:
+                    return int(stamp)
+            except (TypeError, ValueError, OverflowError):
+                continue
+    return None
+
+
+def _safe_url_host(url):
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ''
+        return host[:128]
+    except Exception:
+        return ''
+
+
+def _channel_status_row(ch, now=None):
+    now = time.time() if now is None else float(now)
+    with ch.lock:
+        mode = str(ch.mode)
+        last_access = float(ch.last_access or 0.0)
+        last_ok = float(ch.last_ok or 0.0)
+        last_built = float(ch.last_built_time or 0.0)
+        last_check = float(ch.upstream_last_check_at or 0.0)
+        last_check_ok = float(ch.upstream_last_ok_at or 0.0)
+        last_error_at = float(ch.upstream_last_error_at or 0.0)
+        last_error = str(ch.upstream_last_error or ch.last_error or '')
+        jce_soft = float(ch.jce_url_soft_expire or 0.0)
+        jce_hard = float(ch.jce_url_hard_expire or 0.0)
+        bk_urls_time = float(ch.bk_urls_time or 0.0)
+        built_playlist = str(ch.last_built_playlist or '')
+        source = str(ch.last_built_source or mode)
+        worker = ch.thread
+        worker_alive = bool(worker and worker.is_alive())
+        checks = int(ch.upstream_check_count or 0)
+        failures = int(ch.upstream_failure_count or 0)
+        last_duration = float(ch.upstream_last_duration_ms or 0.0)
+        auth_last = float(ch.auth_last_refresh_at or 0.0)
+        auth_count = int(ch.auth_refresh_count or 0)
+        auth_kind = str(ch.auth_refresh_kind or '')
+        watchdog_restarts = int(ch.watchdog_restart_count or 0)
+        watchdog_error = str(ch.watchdog_last_error or '')
+        recovering = bool(ch.watchdog_recovering)
+        jce_url_present = bool(ch.jce_m3u8_url)
+        bk_url_count = len(ch.bk_urls or [])
+    segment_hosts = []
+    segment_expiries = []
+    for line in built_playlist.splitlines():
+        value = line.strip()
+        if not value or value.startswith('#') or not value.lower().startswith(('http://', 'https://')):
+            continue
+        host = _safe_url_host(value)
+        if host and host not in segment_hosts and len(segment_hosts) < 6:
+            segment_hosts.append(host)
+        expiry = _parse_signed_url_expiry(value, now)
+        if expiry is not None:
+            segment_expiries.append(expiry)
+        if len(segment_hosts) >= 6 and len(segment_expiries) >= 6:
+            break
+    active_age = max(0.0, now - last_access) if last_access else None
+    check_age = max(0.0, now - last_check) if last_check else None
+    playlist_age = max(0.0, now - last_built) if last_built else None
+    if not last_check:
+        upstream_state = 'not_checked'
+    elif last_error_at > last_check_ok:
+        upstream_state = 'degraded'
+    elif check_age is not None and check_age > 300.0:
+        upstream_state = 'stale'
+    else:
+        upstream_state = 'healthy'
+    jce_ttl = max(0.0, jce_hard - now) if jce_url_present and jce_hard else None
+    jce_refresh_in = max(0.0, jce_soft - now) if jce_url_present and jce_soft else None
+    bk_ttl = max(0.0, BK_URL_TTL - (now - bk_urls_time)) if bk_urls_time else None
+    segment_ttl = max(0, min(segment_expiries) - int(now)) if segment_expiries else None
+    if mode == 'jce' and jce_ttl is not None:
+        auth_state = 'expired' if jce_ttl <= 0 else ('refresh_due' if jce_refresh_in == 0 else 'valid')
+        auth_ticket_ttl = int(jce_ttl)
+        auth_ticket_refresh_in = int(jce_refresh_in or 0)
+        auth_ticket_kind = 'jce_signed_playlist_url'
+    elif mode == 'bk' and bk_ttl is not None:
+        auth_state = 'expired' if bk_ttl <= 0 else ('refresh_due' if bk_ttl <= AUTH_WATCHDOG_EXPIRY_GUARD_SEC else 'valid')
+        auth_ticket_ttl = int(bk_ttl)
+        auth_ticket_refresh_in = max(0, int(bk_ttl - AUTH_WATCHDOG_EXPIRY_GUARD_SEC))
+        auth_ticket_kind = 'bk_playurl_cache'
+    else:
+        auth_state = 'unknown'
+        auth_ticket_ttl = None
+        auth_ticket_refresh_in = None
+        auth_ticket_kind = 'origin_expiry_not_exposed'
+    return {
+        'channel': ch.slug,
+        'mode': mode,
+        'playlist_source': source,
+        'active': bool(active_age is not None and active_age <= AUTH_WATCHDOG_ACTIVE_WINDOW_SEC),
+        'last_player_request_age_sec': round(active_age, 1) if active_age is not None else None,
+        'worker_alive': worker_alive,
+        'worker_recovering': recovering,
+        'upstream_state': upstream_state,
+        'upstream_last_check_at': int(last_check) if last_check else None,
+        'upstream_last_check_age_sec': round(check_age, 1) if check_age is not None else None,
+        'upstream_last_ok_at': int(last_check_ok) if last_check_ok else None,
+        'upstream_last_error': last_error[:160],
+        'upstream_check_count': checks,
+        'upstream_failure_count': failures,
+        'upstream_last_duration_ms': round(last_duration, 1),
+        'playlist_last_refresh_at': int(last_built) if last_built else None,
+        'playlist_age_sec': round(playlist_age, 1) if playlist_age is not None else None,
+        'auth_state': auth_state,
+        'auth_ticket_kind': auth_ticket_kind,
+        'auth_ticket_expires_in_sec': auth_ticket_ttl,
+        'auth_ticket_refresh_in_sec': auth_ticket_refresh_in,
+        'auth_last_renewal_at': int(auth_last) if auth_last else None,
+        'auth_renewal_count': auth_count,
+        'auth_last_renewal_kind': auth_kind,
+        'segment_url_expiry_detected': bool(segment_expiries),
+        'segment_url_expires_in_sec': segment_ttl,
+        'segment_cdn_hosts': segment_hosts,
+        'bk_playurl_count': bk_url_count,
+        'watchdog_restart_count': watchdog_restarts,
+        'watchdog_last_error': watchdog_error,
+    }
+
+
+def _auth_watchdog_summary():
+    now = time.time()
+    rows = [_channel_status_row(ch, now) for ch in list(CHANNEL_MAP.values())]
+    states = {}
+    for row in rows:
+        key = row['upstream_state']
+        states[key] = states.get(key, 0) + 1
+    active = sum(1 for row in rows if row['active'])
+    with _AUTH_WATCHDOG_RUNTIME_LOCK:
+        runtime = dict(_AUTH_WATCHDOG_RUNTIME)
+    return {
+        'enabled': AUTH_WATCHDOG_ENABLED,
+        'scan_interval_sec': AUTH_WATCHDOG_INTERVAL_SEC,
+        'active_window_sec': AUTH_WATCHDOG_ACTIVE_WINDOW_SEC,
+        'expiry_guard_sec': AUTH_WATCHDOG_EXPIRY_GUARD_SEC,
+        'last_scan_at': int(runtime['last_scan_at']) if runtime['last_scan_at'] else None,
+        'scan_count': runtime['scan_count'],
+        'restarted_workers': runtime['restarted_workers'],
+        'last_recovery_at': int(runtime['last_recovery_at']) if runtime['last_recovery_at'] else None,
+        'last_error': runtime['last_error'],
+        'known_channels': len(rows),
+        'active_channels': active,
+        'upstream_states': states,
+        'probe_scope': 'playlist/control-plane only; TS segments are never requested',
+    }
+
+
+def _channels_status_snapshot():
+    now = time.time()
+    rows = []
+    for meta in global_channel_dir.unique_channels():
+        slug = meta['slug']
+        ch = get_channel_instance(slug)
+        if ch is None:
+            continue
+        row = _channel_status_row(ch, now)
+        row['name'] = meta.get('name', slug)
+        row['group'] = meta.get('group', '')
+        rows.append(row)
+    summary = {
+        'total_channels': len(rows),
+        'checked_channels': sum(1 for row in rows if row['upstream_state'] != 'not_checked'),
+        'active_channels': sum(1 for row in rows if row['active']),
+        'healthy_channels': sum(1 for row in rows if row['upstream_state'] == 'healthy'),
+        'degraded_channels': sum(1 for row in rows if row['upstream_state'] == 'degraded'),
+        'stale_channels': sum(1 for row in rows if row['upstream_state'] == 'stale'),
+        'unchecked_channels': sum(1 for row in rows if row['upstream_state'] == 'not_checked'),
+    }
+    return {
+        'generated_at': int(now),
+        'policy': {
+            'enabled': AUTH_WATCHDOG_ENABLED,
+            'scan_interval_sec': AUTH_WATCHDOG_INTERVAL_SEC,
+            'active_window_sec': AUTH_WATCHDOG_ACTIVE_WINDOW_SEC,
+            'expiry_guard_sec': AUTH_WATCHDOG_EXPIRY_GUARD_SEC,
+            'media_delivery': 'direct' if DIRECT_MEDIA else 'gateway-relay',
+            'probe_scope': 'playlist/control-plane only; TS segments are never requested',
+        },
+        'summary': summary,
+        'channels': rows,
+    }
+
+
 _latest_channel_lock =threading .Lock ()
 _latest_channel_slug =''
 _latest_channel_ts =0.0 
@@ -6213,6 +6569,7 @@ class Handler (BaseHTTPRequestHandler ):
             f"====================================================\n\n"
             f"全频道订阅: http://{host }/all.m3u\n"
             f"系统健康度: http://{host }/health\n"
+            f"频道上游状态: http://{host }/channels/status\n"
             f"实时诊断日志: http://{host }/diag\n"
             )
             self ._send (200 ,text ,'text/plain; charset=utf-8',head_only =head_only )
@@ -6270,6 +6627,10 @@ class Handler (BaseHTTPRequestHandler ):
                 return 
             self ._send (503 ,'官方节目单正在加载中，请稍后重试\n',head_only =head_only )
             return 
+        if path =='/channels/status':
+            self._send(200, json.dumps(_channels_status_snapshot(), ensure_ascii=False, indent=2),
+                       'application/json; charset=utf-8', head_only=head_only)
+            return
         if path =='/health':
             now =time .time ()
             sess =resolver .state .app_session if resolver else None 
@@ -6282,6 +6643,8 @@ class Handler (BaseHTTPRequestHandler ):
             "version":__version__ ,
             "media_delivery":"direct" if DIRECT_MEDIA else "gateway-relay",
             "direct_header_transport":"EXTHTTP" if DIRECT_MEDIA else "not-required",
+            "auth_watchdog":_auth_watchdog_summary(),
+            "channels_status_endpoint":"/channels/status",
             "jce":{
             "protocol":"ios-50001",
             "cached_live_windows":jce_cached_cnt ,
@@ -7270,6 +7633,8 @@ def main ():
         resolver .start_refresh_worker ()
         threading .Thread (target =init_resolver ,daemon =True ,name ='engine-init').start ()
     srv =ThreadingHTTPServer ((args .bind ,args .port ),Handler )
+    if AUTH_WATCHDOG_ENABLED:
+        threading.Thread(target=auth_watchdog_loop, daemon=True, name='auth-watchdog').start()
     if _hsj and _hsj .enabled ():
         threading .Thread (target =getattr (_hsj ,'warm',_hsj .catalog ),daemon =True ,name ='hsj-catalog').start ()
     if _zgst4k :
