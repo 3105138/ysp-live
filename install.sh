@@ -38,6 +38,7 @@ show_links() {
     printf '  播放列表： http://%s:%s/all.m3u\n' "$ip_addr" "$PORT"
     printf '  海外扩展： http://%s:%s/overseas.m3u（配置华视界 token 后可用）\n' "$ip_addr" "$PORT"
     printf '  健康检查： http://%s:%s/health\n' "$ip_addr" "$PORT"
+  printf '  频道状态： http://%s:%s/channels/status\n' "$ip_addr" "$PORT"
     printf '  诊断页面： http://%s:%s/diag\n' "$ip_addr" "$PORT"
     line
 }
