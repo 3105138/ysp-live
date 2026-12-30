@@ -8,12 +8,12 @@ DATA_DIR="$PROJECT_DIR/data"
 PORT="8767"
 # Docker Hub 官方镜像：优先直接拉取，拉取失败时才回退本地构建
 IMAGE_REPO="tmxkweb/ysp-live"
-IMAGE_TAG="20261230f-DIRECT-FAILOVER"
+IMAGE_TAG="20261230g-AUTH-WATCH"
 # 项目压缩包下载源：优先 GitHub 直连，失败/过慢时自动切换国内可访问的加速镜像
-REPO_ZIP="https://codeload.github.com/3105138/ysp-live/zip/refs/heads/direct-cdn-only-20261230"
+REPO_ZIP="https://codeload.github.com/3105138/ysp-live/zip/refs/heads/feature/auth-upstream-watchdog-20261230"
 REPO_MIRRORS="
-https://gh-proxy.com/https://github.com/3105138/ysp-live/archive/refs/heads/direct-cdn-only-20261230.zip
-https://github.com/3105138/ysp-live/archive/refs/heads/direct-cdn-only-20261230.zip
+https://gh-proxy.com/https://github.com/3105138/ysp-live/archive/refs/heads/feature/auth-upstream-watchdog-20261230.zip
+https://github.com/3105138/ysp-live/archive/refs/heads/feature/auth-upstream-watchdog-20261230.zip
 "
 
 say() { printf '%s\n' "$*"; }
