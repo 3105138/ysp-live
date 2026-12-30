@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: tmxkweb/ysp-live:20261230b-DIRECT
+    image: tmxkweb/ysp-live:20261230c-DYNAMIC-AUTH
     build:
       context: .
       dockerfile: Dockerfile
