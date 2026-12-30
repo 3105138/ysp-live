@@ -6417,6 +6417,9 @@ class Handler (BaseHTTPRequestHandler ):
                             for key, value in shared_satellite_headers.items()
                             if key in ('UID', 'User-Agent', 'Accept') and value
                         }
+                        # BK satellite playlists use this Referer by default; keeping
+                        # it on direct segment requests is harmless for the JCE path.
+                        satellite_headers['Referer'] = 'https://live.cctv.cn/'
                         if satellite_headers.get('UID') and satellite_headers.get('User-Agent'):
                             lines.append('#EXTHTTP:' + json.dumps(
                                 satellite_headers, ensure_ascii=False, separators=(',', ':')
