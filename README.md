@@ -46,7 +46,7 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 **方式一：从本仓库构建严格直连版（推荐）**
 
 ```sh
-git clone https://github.com/3105138/ysp-live.git
+git clone -b direct-cdn-only-20261230 https://github.com/3105138/ysp-live.git
 cd ysp-live
 docker compose up -d --build
 ```
@@ -60,13 +60,13 @@ docker compose up -d --build
 国内网络推荐（jsDelivr CDN）：
 
 ```sh
-sh -c "$(wget -O- https://cdn.jsdelivr.net/gh/3105138/ysp-live@main/install.sh)"
+sh -c "$(wget -O- https://cdn.jsdelivr.net/gh/3105138/ysp-live@direct-cdn-only-20261230/install.sh)"
 ```
 
 GitHub 直连：
 
 ```sh
-sh -c "$(wget -O- https://raw.githubusercontent.com/3105138/ysp-live/main/install.sh)"
+sh -c "$(wget -O- https://raw.githubusercontent.com/3105138/ysp-live/direct-cdn-only-20261230/install.sh)"
 ```
 
 > 安装后可访问 `/health`，确认 `media_delivery` 为 `direct`；访问 `/diag`，确认显示“直连（服务器不转发媒体分片）”。
@@ -148,7 +148,7 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/3105138/ysp-live/main/instal
 
 - **大亨分享**：[项目主页 / 社区](https://tmxk.pp.ua)
 - **Telegram 频道**：[TMXKの分享](https://t.me/tmxktg)
-- **本直连分支源码**：[GitHub - 3105138/ysp-live](https://github.com/3105138/ysp-live)；上游项目：[tmxk2020/ysp-live](https://github.com/tmxk2020/ysp-live)
+- **本直连分支源码**：[GitHub - 3105138/ysp-live（直连分支）](https://github.com/3105138/ysp-live/tree/direct-cdn-only-20261230)；上游项目：[tmxk2020/ysp-live](https://github.com/tmxk2020/ysp-live)
 - **官方镜像**：[Docker Hub - tmxkweb/ysp-live](https://hub.docker.com/r/tmxkweb/ysp-live)
 
 ## 免责声明
