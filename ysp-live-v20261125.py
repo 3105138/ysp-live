@@ -6334,6 +6334,15 @@ class Handler (BaseHTTPRequestHandler ):
             # to each CCTV VDN item. The player will still fetch all media segments
             # directly from the CDN; this endpoint only prepares authorization metadata.
             shared_direct_headers = {}
+            shared_satellite_headers = {}
+            if DIRECT_MEDIA:
+                try:
+                    # Satellite JCE/BK playlists are fetched with qqlive + the JCE UID.
+                    # Pass the same request metadata to the legacy FongMi player so
+                    # its direct CDN segment requests use the matching headers.
+                    shared_satellite_headers = _jce_playlist_headers()
+                except Exception as err:
+                    log(f'[订阅] 获取卫视直连请求头失败: {str(err)[:120]}', min_interval=10.0)
             if DIRECT_MEDIA and resolver is not None:
                 try:
                     with resolver.state_lock:
@@ -6398,6 +6407,22 @@ class Handler (BaseHTTPRequestHandler ):
                             ))
                     except Exception as err:
                         log(f'[{slug}] 订阅授权头生成失败: {str(err)[:120]}', min_interval=10.0)
+                # Satellite channels use JCE/BK media endpoints. Their playlists are
+                # requested with qqlive + JCE UID; propagate the same headers through
+                # the standard EXTHTTP format supported by the existing FongMi APK.
+                if DIRECT_MEDIA and grp == '卫视' and shared_satellite_headers:
+                    try:
+                        satellite_headers = {
+                            key: header_value_clean(str(value))
+                            for key, value in shared_satellite_headers.items()
+                            if key in ('UID', 'User-Agent', 'Accept') and value
+                        }
+                        if satellite_headers.get('UID') and satellite_headers.get('User-Agent'):
+                            lines.append('#EXTHTTP:' + json.dumps(
+                                satellite_headers, ensure_ascii=False, separators=(',', ':')
+                            ))
+                    except Exception as err:
+                        log(f'[{slug}] 卫视直连请求头生成失败: {str(err)[:120]}', min_interval=10.0)
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
             if not only_4k and (not target_group or target_group in '超高清'):
                 lines .extend (zgst4k_m3u_lines (proto ,host ))
