@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: tmxkweb/ysp-live:20261230c-DYNAMIC-AUTH
+    image: tmxkweb/ysp-live:20261230d-SHARED-EXTHTTP
     build:
       context: .
       dockerfile: Dockerfile
