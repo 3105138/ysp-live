@@ -6311,6 +6311,45 @@ class Handler (BaseHTTPRequestHandler ):
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
+        m_direct_auth = re.fullmatch(r'/([a-z0-9_-]+)\\.auth\\.json', path)
+        if m_direct_auth:
+            slug = m_direct_auth.group(1)
+            if not DIRECT_MEDIA or slug not in BACKEND_CHANNELS:
+                self._send(404, 'not found\\n', head_only=head_only)
+                return
+            if resolver is None:
+                self._send(503, '频道授权引擎尚未就绪，请稍后重试\\n', head_only=head_only)
+                return
+            try:
+                with resolver.state_lock:
+                    entry = resolver.state.cache.get(slug)
+                    now_auth = now_f64()
+                    usable = (
+                        entry is not None
+                        and entry.fresh(now_auth)
+                        and entry.expires_at - now_auth > 45.0
+                        and not entry_missing_signed_playback_headers(entry)
+                    )
+                if not usable:
+                    entry = resolver.ensure_channel(slug, force=entry is not None)
+                direct_headers = cctv_playback_headers_for_entry(entry)
+                if not direct_headers.get('APPSIGN') or not direct_headers.get('APPRANDOMSTR'):
+                    raise YsptpError('signed playback headers unavailable')
+                direct_headers = {
+                    key: header_value_clean(str(value))
+                    for key, value in direct_headers.items()
+                    if key in ('UID', 'APPID', 'APPSIGN', 'APPRANDOMSTR', 'Referer', 'User-Agent') and value
+                }
+                self._send(
+                    200,
+                    json.dumps(direct_headers, ensure_ascii=False, separators=(',', ':')),
+                    'application/json; charset=utf-8',
+                    head_only=head_only,
+                )
+            except Exception as err:
+                log(f'[{slug}] 动态播放授权获取失败: {str(err)[:160]}', min_interval=5.0)
+                self._send(503, '频道授权获取失败，请稍后重试\\n', head_only=head_only)
+            return
         if path =='/all.m3u':
             host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
             raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
@@ -6344,30 +6383,14 @@ class Handler (BaseHTTPRequestHandler ):
                 if slug in TIMESHIFT_SUPPORTED :
                     attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
                 lines .append (f'#EXTINF:-1{attrs },{name }')
-                # FongMi-style players can forward #EXTHTTP headers to every HLS request,
-                # including TS segments. In direct mode, attach the fresh per-channel
-                # CCTV VDN signature to the subscription item; never proxy the media.
-                if DIRECT_MEDIA and resolver is not None and slug in BACKEND_CHANNELS:
-                    try:
-                        with resolver.state_lock:
-                            entry = resolver.state.cache.get(slug)
-                            direct_headers = (
-                                cctv_playback_headers_for_entry(entry)
-                                if entry is not None and entry.fresh(now_f64())
-                                else {}
-                            )
-                        if direct_headers.get('APPSIGN') and direct_headers.get('APPRANDOMSTR'):
-                            direct_headers = {
-                                key: header_value_clean(str(value))
-                                for key, value in direct_headers.items()
-                                if key in ('UID', 'APPID', 'APPSIGN', 'APPRANDOMSTR', 'Referer', 'User-Agent') and value
-                            }
-                            lines.append('#EXTHTTP:' + json.dumps(
-                                direct_headers, ensure_ascii=False, separators=(',', ':')
-                            ))
-                    except Exception:
-                        # Keep the subscription usable for non-authenticated/direct sources.
-                        pass
+                # Resolve each CCTV channel's signed headers only when that channel is selected.
+                # FongMi reads this private EXTHTTP marker and fetches the channel-specific
+                # JSON endpoint before starting playback. Media segments remain CDN-direct.
+                if DIRECT_MEDIA and slug in BACKEND_CHANNELS:
+                    auth_url = f'{proto}://{host}/{slug}.auth.json'
+                    lines.append('#EXTHTTP:' + json.dumps(
+                        {'__YSP_AUTH_URL': auth_url}, ensure_ascii=False, separators=(',', ':')
+                    ))
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
             if not only_4k and (not target_group or target_group in '超高清'):
                 lines .extend (zgst4k_m3u_lines (proto ,host ))
