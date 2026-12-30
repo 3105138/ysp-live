@@ -10,10 +10,10 @@ PORT="8767"
 IMAGE_REPO="tmxkweb/ysp-live"
 IMAGE_TAG="20261230b-DIRECT"
 # 项目压缩包下载源：优先 GitHub 直连，失败/过慢时自动切换国内可访问的加速镜像
-REPO_ZIP="https://codeload.github.com/3105138/ysp-live/zip/refs/heads/main"
+REPO_ZIP="https://codeload.github.com/3105138/ysp-live/zip/refs/heads/direct-cdn-only-20261230"
 REPO_MIRRORS="
-https://gh-proxy.com/https://github.com/3105138/ysp-live/archive/refs/heads/main.zip
-https://github.com/3105138/ysp-live/archive/refs/heads/main.zip
+https://gh-proxy.com/https://github.com/3105138/ysp-live/archive/refs/heads/direct-cdn-only-20261230.zip
+https://github.com/3105138/ysp-live/archive/refs/heads/direct-cdn-only-20261230.zip
 "
 
 say() { printf '%s\n' "$*"; }
@@ -91,7 +91,7 @@ fetch_source() {
         return 1
     fi
     unzip -q "$ZIP_FILE" -d "$TMP_DIR" || return 1
-    SOURCE_DIR="$TMP_DIR/ysp-live-main"
+    SOURCE_DIR=$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
     [ -f "$SOURCE_DIR/Dockerfile" ] || { say "错误：下载的项目中缺少 Dockerfile。"; return 1; }
     [ -f "$SOURCE_DIR/docker-compose.yml" ] || { say "错误：下载的项目中缺少 docker-compose.yml。"; return 1; }
     [ -f "$SOURCE_DIR/ysp-live-v20261125.py" ] || { say "错误：下载的项目中缺少主程序文件。"; return 1; }
