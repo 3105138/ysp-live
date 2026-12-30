@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: tmxkweb/ysp-live:20261230f-DIRECT-FAILOVER
+    image: tmxkweb/ysp-live:20261230g-AUTH-WATCH
     build:
       context: .
       dockerfile: Dockerfile
