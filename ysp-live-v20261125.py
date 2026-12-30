@@ -6311,14 +6311,14 @@ class Handler (BaseHTTPRequestHandler ):
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
-        m_direct_auth = re.fullmatch(r'/([a-z0-9_-]+)\\.auth\\.json', path)
+        m_direct_auth = re.fullmatch(r'/([a-z0-9_-]+)\.auth\.json', path)
         if m_direct_auth:
             slug = m_direct_auth.group(1)
             if not DIRECT_MEDIA or slug not in BACKEND_CHANNELS:
-                self._send(404, 'not found\\n', head_only=head_only)
+                self._send(404, 'not found\n', head_only=head_only)
                 return
             if resolver is None:
-                self._send(503, '频道授权引擎尚未就绪，请稍后重试\\n', head_only=head_only)
+                self._send(503, '频道授权引擎尚未就绪，请稍后重试\n', head_only=head_only)
                 return
             try:
                 with resolver.state_lock:
@@ -6348,7 +6348,7 @@ class Handler (BaseHTTPRequestHandler ):
                 )
             except Exception as err:
                 log(f'[{slug}] 动态播放授权获取失败: {str(err)[:160]}', min_interval=5.0)
-                self._send(503, '频道授权获取失败，请稍后重试\\n', head_only=head_only)
+                self._send(503, '频道授权获取失败，请稍后重试\n', head_only=head_only)
             return
         if path =='/all.m3u':
             host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
