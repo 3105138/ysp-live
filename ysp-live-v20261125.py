@@ -5333,7 +5333,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             if streak >=3 :
                 _backup_record (False )
             log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败，尝试临时回退 (15006={_jce_15006_active()})',min_interval=10.0 )
-            if _has_web (ch ):
+            if _has_web (ch ) and not DIRECT_MEDIA:
                 try :
                     ch .mode ='web'
                     if web_refresh (ch ):
@@ -5451,7 +5451,7 @@ def _web_primary_refresh (ch ,is_foreground ):
                 return True
             ch .web_retry_at =time .time ()+(20.0 if not has_pl else 30.0 )
             log (f'[{ch .slug}] 网页版主线路连续 {streak} 次失败，尝试临时回退: {type(web_error).__name__}: {str(web_error)[:80]}',min_interval=10.0 )
-            if _has_gehua (ch ):
+            if _has_gehua (ch ) and not DIRECT_MEDIA:
                 try :
                     ch .mode ='gehua'
                     ok =gehua_refresh (ch )
@@ -5590,7 +5590,7 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
                 return True 
         return False 
     ch .entered_backup_at =time .time ()
-    if _has_web (ch ):
+    if _has_web (ch ) and not DIRECT_MEDIA:
         ch .mode = 'web'
         log (f'[{ch.slug}] JCE 异常/限流，切换央视频网页版线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
         try :
@@ -5603,7 +5603,7 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
         except Exception as web_error :
             ch .web_retry_at =time .time ()+20.0
             log (f'[{ch.slug}] 央视频网页版线路不可用，继续歌华/BK: {type(web_error).__name__}: {str(web_error)[:80]}', min_interval=10.0)
-    if _has_gehua (ch ):
+    if _has_gehua (ch ) and not DIRECT_MEDIA:
         ch .mode = 'gehua'
         log (f'[{ch.slug}] JCE 异常/限流，切换歌华备用线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
         try :
@@ -5643,6 +5643,11 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
         return True
     return False 
 def refresh_once (ch ,is_foreground :bool =False ):
+    # Strict direct mode must never publish segments served by local gateway endpoints.
+    # Gehua/Web fallback playlists are generated with local proxy URLs, whose routes return 410 in this mode.
+    if DIRECT_MEDIA and ch.mode in ('gehua', 'web'):
+        log(f'[{ch.slug}] 严格直连模式：跳过本机代理线路 {ch.mode}，改回 JCE/BK/CDN 线路', min_interval=15.0)
+        ch.mode = 'jce'
     # 动态选线：按各线路当前可用性与综合评分选择当前线路（不可用线路排后，可用线路择优）。
     if LINE_SELECT_ENABLED :
         try :
@@ -5702,7 +5707,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
                 except JceClientDisconnected:
                     return False
                 except Exception as alt_error:
-                    alt_name = 'Gehua' if _has_gehua(ch) else 'JCE'
+                    alt_name = 'Gehua' if (_has_gehua(ch) and not DIRECT_MEDIA) else 'JCE'
                     ch.last_error = ('BK: %s; %s: %s' % (bk_error, alt_name, alt_error))[:120]
         else:
             try:
