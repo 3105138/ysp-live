@@ -8,7 +8,7 @@ DATA_DIR="$PROJECT_DIR/data"
 PORT="8767"
 # Docker Hub 官方镜像：优先直接拉取，拉取失败时才回退本地构建
 IMAGE_REPO="tmxkweb/ysp-live"
-IMAGE_TAG="20261230e-SAT-EXTHTTP"
+IMAGE_TAG="20261230f-DIRECT-FAILOVER"
 # 项目压缩包下载源：优先 GitHub 直连，失败/过慢时自动切换国内可访问的加速镜像
 REPO_ZIP="https://codeload.github.com/3105138/ysp-live/zip/refs/heads/direct-cdn-only-20261230"
 REPO_MIRRORS="
